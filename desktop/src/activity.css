@@ -1,0 +1,187 @@
+.activity-card {
+  min-width: 0;
+  margin-bottom: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.activity-card-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 7px 8px;
+}
+
+summary.activity-card-row, .activity-output summary {cursor: pointer; list-style: none;}
+summary.activity-card-row::-webkit-details-marker, .activity-output summary::-webkit-details-marker {display: none;}
+summary.activity-card-row:hover, .activity-output summary:hover {color: var(--accent);}
+details[open] > summary > .activity-chevron {transform: rotate(180deg);}
+.activity-chevron {flex: none; color: var(--faint);}
+
+.activity-glyph {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.activity-name, .review-file small {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.activity-name {flex: 1; font-size: 12px; font-weight: 650;}
+.activity-time {flex: none; font-size: 11px; color: var(--faint); font-variant-numeric: tabular-nums;}
+.activity-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 2px 5px;
+  border-radius: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  background: var(--surface);
+}
+
+/* Semantic tint pairs work with the theme's foreground contrast. */
+[data-status="completed"], [data-status="added"], [data-status="approved"] {--activity-tone: var(--success);}
+[data-status="failed"], [data-status="deleted"], [data-status="denied"] {--activity-tone: var(--alert);}
+[data-status="unreadable"], [data-status="pending"] {--activity-tone: var(--warning);}
+[data-status="edited"], [data-status="running"] {--activity-tone: var(--accent);}
+.activity-glyph[data-status], .activity-status[data-status] {
+  color: var(--activity-tone, var(--muted));
+  background: color-mix(in srgb, var(--activity-tone, var(--muted)) 11%, var(--paper));
+}
+
+.activity-raw {
+  margin: 0 8px 8px;
+  max-height: 275px;
+  overflow: auto;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  line-height: 1.55;
+  tab-size: 4;
+}
+
+.tool-transcript {min-width: 0;}
+.tool-group-cards {padding: 0 8px;}
+.tool-call .activity-name code {font-weight: 500; color: var(--muted);}
+.tool-call .activity-raw {white-space: pre-wrap; overflow-wrap: anywhere;}
+.tool-call .activity-arguments {max-height: 180px;}
+.tool-call > .activity-empty {padding: 0 8px;}
+.live-tool-output {
+  margin-bottom: 8px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--paper);
+}
+.live-tool-output header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  color: var(--muted);
+}
+.live-tool-output header code {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.live-tool-output .activity-raw {
+  max-height: 150px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.activity-output summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px 7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.review-file {flex: 1; min-width: 0;}
+.review-file small {font-size: 10px; color: var(--faint);}
+.review-counts {display: flex; flex: none; gap: 4px; font: 600 10px/1.3 "Cascadia Code", Consolas, monospace;}
+.review-counts > span {color: var(--activity-tone);}
+.inspector-body h2 > small {margin-inline-start: auto; color: var(--faint); font-weight: 500;}
+.activity-empty {padding: 8px 0; overflow-wrap: anywhere;}
+.review-command {display: block; margin: 0 8px 3px; padding: 6px 8px; border-radius: 5px; background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere;}
+.inspector-body .review-check-path {margin: 4px 8px 6px; color: var(--faint); font-size: 11px; overflow-wrap: anywhere;}
+
+.review-diff {
+  max-height: 380px;
+  overflow: auto;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 10px 10px;
+  background: var(--paper);
+}
+
+.review-diff table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 11px/1.65 "Cascadia Code", Consolas, "Microsoft YaHei UI", monospace;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.review-diff td {padding: 1px 5px;}
+.review-diff td:nth-child(-n+2):not([colspan]) {
+  width: 1%;
+  text-align: right;
+  color: var(--faint);
+  border-right: 1px solid var(--line);
+  padding-inline: 6px;
+  user-select: none;
+}
+.review-diff td:nth-child(3) {width: 1%; user-select: none;}
+.review-diff [data-kind="addition"] {color: var(--success); background: color-mix(in srgb, var(--success) 11%, var(--paper));}
+.review-diff [data-kind="deletion"] {color: var(--alert); background: color-mix(in srgb, var(--alert) 10%, var(--paper));}
+.review-diff [data-kind="hunk"] {color: var(--accent); background: var(--accent-soft);}
+.review-diff [data-kind="note"] {color: var(--muted); font-style: italic;}
+.review-diff td[colspan] {padding-inline: 9px;}
+
+.activity-timeline {list-style: none; margin: 0; padding: 5px 0 0 5px;}
+.activity-timeline > li {
+  position: relative;
+  min-width: 0;
+  padding: 0 0 11px 11px;
+  border-left: 1px solid var(--strong-line);
+}
+.activity-timeline > li:last-child {border-color: transparent;}
+.activity-timeline > li::before {
+  content: "";
+  position: absolute;
+  top: 9px;
+  left: -4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--activity-tone, var(--strong-line));
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.activity-timeline .activity-card {margin-bottom: 0;}
+.activity-timeline article {padding: 3px 0 0; min-width: 0; overflow-wrap: anywhere;}
+.activity-event-title {display: flex; align-items: flex-start; gap: 6px; font-size: 12px;}
+.activity-event-title svg {flex: none; color: var(--activity-tone, var(--accent));}
+.inspector-body .activity-event-detail, .inspector-body .activity-event-meta {margin: 3px 0 0 20px; color: var(--muted);}
+.inspector-body .activity-event-meta {font-size: 11px; color: var(--faint);}
+.activity-event-detail {white-space: pre-wrap;}

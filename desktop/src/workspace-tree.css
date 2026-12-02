@@ -1,0 +1,8 @@
+.workspace-tree-row {display: flex; align-items: center; gap: 1px; min-width: 0; border-radius: 7px;}
+.workspace-tree-row > :is(.project-row, .task-row) {flex: 1; min-width: 0;}
+.workspace-tree-row > .workspace-tree-action {flex: none; width: 23px; height: 25px; padding: 0;}
+@media (hover: hover) {
+  .workspace-tree-row:not(:hover):not(:focus-within) > .workspace-tree-action {opacity: 0;}
+}
+.workspace-free-heading {margin-top: 17px; color: var(--muted);}
+.workspace-free-list {padding-left: 0;}

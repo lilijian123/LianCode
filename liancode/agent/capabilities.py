@@ -1,0 +1,364 @@
+import asyncio
+import json
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
+
+from ..collaboration import Collaboration
+from ..orchestration import GoalController, Planning, WorkflowRuntime, register_planning, register_workflow
+from ..tools import BUILTINS, Tools, WorkspaceReview, schema
+from ..tools.permissions import PermissionDenied
+from ..tools.shell import command
+
+
+HEARTBEAT_SECONDS = 30
+
+
+class Capabilities:
+    def __init__(self, agent, task, project, config, secret, tools, event, approve, recover=True, *, coordinator=False,
+                 cooperating_writer=False):
+        self.agent, self.project, self.config = agent, project, config
+        self.secret, self.tools, self.event, self.approve = secret, tools, event, approve
+        self.planning = Planning(agent.store, project, task)
+        self.failed_teammates = set()
+        self.coordinator = coordinator
+        self.cooperating_writer = cooperating_writer
+        self.goal = GoalController(agent.store, task, event)
+        self.collaboration = Collaboration(agent.store, str(task), project, self.planning)
+        if recover:
+            self.collaboration.jobs.recover()
+            if not coordinator:
+                self.collaboration.team.recover()
+        self.workflow = WorkflowRuntime(agent.store, project, self.workflow_agent, event)
+        for path in sorted((project / ".liancode" / "workflows").glob("*.json")):
+            if not path.resolve().is_relative_to(project):
+                continue
+            try:
+                with path.open(encoding="utf-8-sig") as source:
+                    data = json.loads(source.read(100_000))
+                steps = {}
+                for name, definition in data["steps"].items():
+                    prompt = definition["prompt"]
+                    if not isinstance(prompt, str) or not prompt.strip():
+                        raise ValueError("步骤需要有效提示词")
+                    tools = definition.get("tools")
+                    if tools is not None and (not isinstance(tools, list) or any(not isinstance(tool, str) for tool in tools)):
+                        raise ValueError("步骤的 tools 必须是工具名称列表")
+
+                    async def step(ctx, args, dependencies, name=name, prompt=prompt, definition=definition, tools=tools):
+                        inputs = json.dumps({"arguments": args, "dependencies": dependencies}, ensure_ascii=False)
+                        return await ctx.agent(prompt + "\n" + inputs, schema=definition.get("schema"), label=name, tools=tools)
+
+                    steps[name] = (definition.get("depends_on", []), step)
+                self.workflow.register_graph(data["name"], data["description"], steps)
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                event("workflow_config", {"file": path.name, "error": str(error)})
+
+    def register(self):
+        register_planning(self.tools, self.planning)
+        register_workflow(self.tools, self.workflow)
+        self.collaboration.register(self.tools, self.approve, self.background_command, self.scheduled, self.teammate,
+                                    poll_team=self.run_ready_worker if self.coordinator else None)
+        if self.coordinator:
+            for name in ("task_claim", "task_complete", "task_release"):
+                self.tools.entries.pop(name)
+
+            async def review(arguments):
+                team, worktrees = self.collaboration.team, self.collaboration.worktrees
+                key, accept = arguments["task_id"], arguments["accept"]
+                task = self.planning.get(key)
+                if task["status"] != "review":
+                    raise ValueError("只有待验收任务可以裁定")
+                binding = worktrees.binding_for(key)
+                decision = "接受" if accept else "拒绝"
+                if not await self.approve(f"{decision}任务验收 · {task['subject']}\n{task['review_evidence']}\n{binding['path']}"):
+                    raise PermissionDenied("任务验收裁定未获批准")
+                result = team.resolve_review(key, binding["lease_version"], accept)
+                if accept:
+                    result["disposition"] = await worktrees.plan_disposition(key)
+                self.event("team_review_resolved", result)
+                return json.dumps(result, ensure_ascii=False)
+
+            self.tools.add(schema("team_review_respond", "提交验收结论，接受后默认保留工作树", {
+                "task_id": "待验收任务 ID", "accept": {"type": "boolean"},
+            }), "协作", True, review)
+
+    async def model(self, prompt, schema_value=None, label="worker"):
+        system = "你是一个独立的编程工作单元。仅依据提供的证据回答。"
+        if schema_value is not None:
+            system += "只返回符合此 JSON Schema 的 JSON：" + json.dumps(schema_value, ensure_ascii=False)
+        message, usage = await self.agent.request(self.config, self.secret, [
+            {"role": "system", "content": system}, {"role": "user", "content": prompt},
+        ], [], self.event, lambda *_: None)
+        self.event("usage", dict(usage, purpose=label))
+        return self.output(message["content"], schema_value)
+
+    @staticmethod
+    def output(content, schema_value):
+        content = content.strip()
+        if schema_value is None:
+            return content
+        fence = chr(96) * 3
+        if content.startswith(fence):
+            content = content.partition("\n")[2].removesuffix(fence).strip()
+        return json.loads(content)
+
+    async def workflow_agent(self, prompt, schema_value, label, *, tools=None):
+        if tools is None:
+            allowed = {"find_files", "list_files", "search", "read_file", "search_memory", "load_skill",
+                       "git_status", "git_diff", "git_log"}
+        else:
+            available = set(BUILTINS) | {"load_skill"}
+            available.update(name for name, item in self.tools.entries.items() if item.source.startswith("MCP/"))
+            allowed = set(tools)
+            unavailable = allowed - available
+            if unavailable:
+                raise ValueError("工作流节点工具不可用：" + "、".join(sorted(unavailable)))
+        rules = f"工作流节点 {label}。结合提供的材料和项目文件完成任务。项目目录 {self.project}。"
+        if schema_value is not None:
+            rules += "最终输出符合此 JSON Schema 的 JSON：" + json.dumps(schema_value, ensure_ascii=False)
+        content = await self.agent.loop(
+            self.config, self.secret, rules, [{"role": "user", "content": prompt}],
+            self.tools.schemas(allowed),
+            partial(self.tools.invoke, allowed=allowed, actor=f"workflow/{label}"),
+            self.event, lambda *_: None, lambda _: None,
+        )
+        return self.output(content, schema_value)
+
+    async def background_command(self, text, relative):
+        path = Path(relative)
+        await self.tools.before_change(None)
+        output, code = await command(path, text, self.event)
+        if code:
+            raise RuntimeError(output)
+        return output
+
+    async def scheduled(self, payload):
+        return await self.model(payload, label="cron")
+
+    async def teammate(self, member, assignment, mailbox, *, journal=None):
+        team = self.collaboration.team
+        name = member["name"]
+        for mail in mailbox:
+            if mail["kind"] == "shutdown_request":
+                team.respond(name, mail["request_id"], True, "已完成本轮清理")
+                return "队友已关闭"
+        request = json.dumps({"role": member["role"], "assignment": assignment, "mail": mailbox}, ensure_ascii=False)
+        if assignment is None:
+            return await self.model(request, label="team-mail")
+        if member["require_plan"] and member["plan"] != "approved":
+            if member["plan"] == "pending":
+                return "等待主代理审批"
+            plan = await self.model("为该任务提交一份可验证的计划。\n" + request, label="team-plan")
+            team.request(name, "lead", "plan", plan)
+            return plan
+        root = self.collaboration.worktrees.path_for(assignment["id"]) or self.project
+        isolated_review = WorkspaceReview(root) if root != self.project else None
+        review = isolated_review.capture if isolated_review else self.tools.before_change
+        version = member.get("version")
+
+        async def before_change(path):
+            if review:
+                await review(path)
+            if version is not None and not team.may_mutate(name, lease_version=version):
+                raise PermissionDenied("当前队友已失去任务写入租约")
+
+        worker = Tools(root, self.approve, self.event, self.agent.store, self.tools.disabled, before_change,
+                       permission_mode=self.tools.permission_mode, http_client=self.tools.http_client)
+        worker.policy = self.tools.policy
+
+        async def send(arguments):
+            if journal and not team.may_mutate(name, lease_version=version):
+                raise PermissionDenied("当前队友已失去任务租约")
+            team.send(name, "lead", arguments["text"])
+            return "已发送给主代理"
+
+        worker.add(schema("team_report", "向主代理报告阶段结果", {"text": "结果"}), "协作", False, send)
+        outcome = {}
+
+        async def finish(arguments):
+            if journal and not team.may_mutate(name, lease_version=version):
+                raise PermissionDenied("当前队友已失去任务租约")
+            outcome.update(arguments)
+            return "已登记任务结果，可以结束本轮"
+
+        worker.add(schema("team_finish", "结束任务前提交完成状态与证据", {
+            "success": {"type": "boolean"}, "detail": "已完成的工作、验证结果或阻塞原因",
+        }), "协作", False, finish)
+        allowed = team.task_tools(name, worker.entries, lease_version=version)
+        def event(kind, data):
+            if journal:
+                self.agent.store.event(*journal, kind, data)
+            self.event(kind, data)
+
+        def save(messages):
+            if journal:
+                self.agent.store.add_messages(journal[0], messages)
+
+        try:
+            result = await self.agent.loop(
+                self.config, self.secret, f"队友 {name}。工作目录 {root}。结束前必须用 team_finish 报告真实结果。",
+                [{"role": "user", "content": request}], worker.schemas(allowed),
+                lambda tool, args, call_id=None: worker.invoke(tool, args, allowed, call_id,
+                                                               actor=f"team/{name}" if journal else "agent"),
+                event, lambda *_: None, save, **({"journal": journal} if journal else {}),
+            )
+        finally:
+            if isolated_review:
+                event("team_review", {"name": name, "path": str(root), "diff": await isolated_review.result()})
+        return outcome or {"success": False, "detail": result or "队友未提交完成证据"}
+
+    async def run_ready_worker(self, name):
+        team, worktrees = self.collaboration.team, self.collaboration.worktrees
+        records = team.records.load()
+        member = team._member(records, name)
+        if name in team.runners or member["status"] in ("stopped", "interrupted"):
+            return None
+        mailbox = team.inbox(name, mark_read=False)
+        key = member["task"]
+        if key is None and mailbox:
+            return await team.run_idle(name, [], self.teammate)
+        if key is None:
+            lease = team.claim_ready(name)
+            if lease is None:
+                return None
+            key, version = lease["task_id"], lease["lease_version"]
+            member = team._member(team.records.load(), name)
+        else:
+            claim = records.get("claims", {}).get(key, {})
+            if claim.get("version") != member["version"] or not claim.get("awaiting_plan"):
+                return None
+            version = member["version"]
+            if shutdown := next((mail for mail in mailbox if mail["kind"] == "shutdown_request"), None):
+                team.respond(name, shutdown["request_id"], True, "已完成本轮清理")
+                team.inbox(name)
+                return {"task": key, "status": "stopped", "detail": "队友已按协议关闭"}
+            if not team.resume_plan(name, key, version):
+                return None
+
+        def renew():
+            if not team.heartbeat(name, key, version):
+                raise ValueError("队友任务租约已失效")
+
+        async def create_approval(description):
+            accepted = await self.approve(description)
+            renew()
+            return accepted
+
+        async def work():
+            assignment = self.planning.get(key)
+            if member["plan"] == "rejected":
+                raise ValueError("队友计划已拒绝")
+            if member["require_plan"] and member["plan"] != "approved":
+                plan = await self.teammate(member, assignment, [])
+                return {"task": key, "status": "waiting_plan", "detail": plan}
+            if worktrees.binding_for(key) is None:
+                if "worktree_create" in self.tools.disabled:
+                    raise PermissionDenied("项目已停用任务工作树创建")
+                self.tools.policy.check("worktree_create", {"task_id": key}, True)
+                if not await worktrees.create(key, create_approval, owner=name, lease_version=version):
+                    raise PermissionDenied("任务工作树未获批准")
+            assignment = await team.start_claimed(name, key, version, worktrees)
+            store = self.agent.store
+            binding = worktrees.binding_for(key)
+            lease = {"task_id": key, "owner": name, "lease_version": version}
+            if self.cooperating_writer is True:
+                lease["executor"] = "local_session_writer"
+            store.save_harness_checkpoint(key, self.project, planning=self.planning, worktree=binding, lease=lease)
+            run = store.start(key, asdict(self.config))
+            terminal = "失败"
+            try:
+                result = await self.teammate(member, assignment, team.inbox(name), journal=(key, run))
+                renew()
+                outcome = team.report_claim(name, key, version, result["detail"], success=result["success"])
+                terminal = "已完成" if result["success"] else "失败"
+                return outcome
+            finally:
+                store.state(key, run, terminal)
+
+        team.runners.add(name)
+        worker = asyncio.create_task(work())
+        try:
+            renew()
+            while not (await asyncio.wait({worker}, timeout=HEARTBEAT_SECONDS))[0]:
+                renew()
+            result = worker.result()
+        except (Exception, asyncio.CancelledError) as error:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            cancelled = isinstance(error, asyncio.CancelledError)
+            result = team.report_claim(name, key, version, "队友执行已取消" if cancelled else str(error), success=False)
+            if cancelled:
+                self.event("team_result", dict(result, name=name))
+                raise
+        finally:
+            team.runners.discard(name)
+        self.event("team_result", dict(result, name=name))
+        return result
+
+    async def advance_teams(self):
+        team = self.collaboration.team
+        updates = []
+        if "team_poll" in self.tools.disabled:
+            return ""
+        try:
+            asks = self.tools.policy.check("team_poll", {}, False)
+        except PermissionDenied:
+            return ""
+        if self.coordinator:
+            names = [member["name"] for member in team.list() if member["status"] not in ("stopped", "interrupted")]
+
+            async def poll(name):
+                if not asks or await self.approve(f"推进队友 · {name}\n项目 · {self.project}"):
+                    return await self.run_ready_worker(name)
+
+            results = await asyncio.gather(*(poll(name) for name in names))
+            return "\n".join(f"{name} · {result.get('status', '已返回')} · {result['detail'][:2500]}"
+                             for name, result in zip(names, results) if result)
+        for member in team.list():
+            tasks = self.planning.list()
+            name = member["name"]
+            if name in self.failed_teammates or not team.has_work(member, tasks):
+                continue
+            if asks and not await self.approve(f"推进队友 · {name}\n项目 · {self.project}"):
+                self.failed_teammates.add(name)
+                continue
+            result = await team.run_idle(name, tasks, self.teammate)
+            if result is None:
+                continue
+            if result.get("success") is False:
+                self.failed_teammates.add(name)
+            self.event("team_result", dict(result, name=name))
+            updates.append(f"{name} · {result.get('status', '已返回')} · {result.get('detail', '')[:2500]}")
+        return "\n".join(updates)
+
+    def drain(self):
+        notes = self.collaboration.jobs.drain()
+        for item in notes:
+            self.event("background_result", item)
+        return "\n".join(f"{row['label']} · {row['status']} · {row['result'][:3000]}" for row in notes)
+
+    async def before_stop(self, history):
+        await self.wait_background()
+        notes = "\n".join(filter(None, (self.drain(), await self.advance_teams())))
+        if notes:
+            return "后台或团队工作已返回，请结合实际记录继续。\n" + notes
+        if self.collaboration.team.pending_requests():
+            return ""
+
+        async def evaluate(condition, messages):
+            prompt = "作为独立评估器，根据工作记录判断完成条件。缺少证据时应返回未完成。\n"
+            prompt += json.dumps({"condition": condition, "messages": messages}, ensure_ascii=False)
+            schema_value = {"type": "object", "required": ["ok", "reason", "impossible"], "properties": {
+                "ok": {"type": "boolean"}, "reason": {"type": "string"}, "impossible": {"type": "boolean"},
+            }}
+            return await self.model(prompt, schema_value, "goal-evaluator")
+
+        decision = await self.goal.after_turn(history, evaluate)
+        return f"目标校验未通过，请继续完成当前目标。\n{decision.reason}" if decision.action == "block" else ""
+
+    async def wait_background(self):
+        workers = tuple(self.collaboration.jobs.workers.values())
+        if workers:
+            self.event("background_wait", {"count": len(workers)})
+            await asyncio.gather(*workers, return_exceptions=True)

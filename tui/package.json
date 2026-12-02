@@ -1,0 +1,23 @@
+{
+  "name": "liancode-tui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/cli.js",
+    "test": "npm run build && node --test"
+  },
+  "dependencies": {
+    "ink": "7.1.1",
+    "react": "^19.2.0",
+    "strip-ansi": "^7.1.0",
+    "wrap-ansi": "^9.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/react": "^19.2.0",
+    "typescript": "^5.9.3"
+  }
+}
