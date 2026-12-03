@@ -64,8 +64,9 @@ export function Inspector({pane, onPane, events, metrics, close}: {
 
 const blankModel = {name: '', endpoint: '', model: ''};
 
-export function ModelSettings({models, current, save, test, close}: {
+export function ModelSettings({models, fallbackModels, current, save, test, close}: {
   models: Model[];
+  fallbackModels: Model[];
   current: string;
   save: (config: Model, secret: string, clear: boolean) => Promise<void>;
   test: (config: Model, secret: string, clear: boolean) => Promise<string>;
@@ -133,6 +134,14 @@ export function ModelSettings({models, current, save, test, close}: {
                 onChange={event => setConfig({...config, context_tokens: event.target.valueAsNumber})}/></label>
               <label>最大轮次<input type="number" min="1" step="1" value={config.max_rounds ?? 12}
                 onChange={event => setConfig({...config, max_rounds: event.target.valueAsNumber})}/></label>
+              <label>模型请求重试次数<input type="number" required min="0" max="5" step="1" value={config.retries ?? 1}
+                onChange={event => setConfig({...config, retries: event.target.valueAsNumber})}/></label>
+              <label>备用模型<select value={config.fallback ?? ''}
+                onChange={event => setConfig({...config, fallback: event.target.value})}>
+                <option value="">关闭自动切换</option>
+                {fallbackModels.filter(item => item.name !== config.name).map(item =>
+                  <option key={item.name} value={item.name}>{item.model} · {item.endpoint}</option>)}
+              </select></label>
               <label>输入单价<input inputMode="decimal" value={config.input_price ?? ''}
                 onChange={event => setConfig({...config, input_price: event.target.value})}/></label>
               <label>输出单价<input inputMode="decimal" value={config.output_price ?? ''}

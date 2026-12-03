@@ -36,11 +36,18 @@ class Teams:
     def list(self):
         return list(self.records.load().get("members", {}).values())
 
-    def recover(self):
+    def recover(self, *, expire_claims=False):
+        interrupted = 0
         with self.records.change() as data:
             for member in data.get("members", {}).values():
                 if member["status"] == "working" and member["name"] not in self.runners:
                     member["status"] = "interrupted"
+                    interrupted += 1
+                    if expire_claims:
+                        claim = data.get("claims", {}).get(member["task"], {})
+                        if claim.get("status") in ("claimed", "in_progress") and "expires_at" in claim:
+                            claim["expires_at"] = min(claim["expires_at"], self.clock())
+        return interrupted
 
     def pending_requests(self, recipient="lead"):
         return [request for request in self.records.load().get("requests", {}).values()

@@ -66,11 +66,14 @@ class BackgroundJobs:
     def recover(self):
         with self.records.change() as jobs:
             sequence = len(self._ordered_results(jobs))
+            recovered = 0
             for key, job in jobs.items():
                 if key not in self.workers and job["status"] in ("queued", "running"):
                     sequence += 1
+                    recovered += 1
                     job.update(status="interrupted", result="应用退出时任务仍未完成", finished=stamp(),
                                result_sequence=sequence)
+        return recovered
 
     async def cancel(self, key):
         worker = self.workers.pop(key, None)

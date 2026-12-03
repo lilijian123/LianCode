@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 from contextlib import closing, contextmanager
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
@@ -277,7 +276,7 @@ class Planning:
         if db is not None:
             yield db
             return
-        with closing(sqlite3.connect(self.store.path)) as connection, connection:
+        with closing(self.store.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             yield connection
 

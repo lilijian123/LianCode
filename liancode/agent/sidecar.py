@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import keyring
@@ -12,7 +13,7 @@ import keyring
 from .desktop_bridge import DesktopSessionServer, desktop_direct, desktop_model, desktop_permission_mode
 from .model import KEYRING_SERVICE, ModelConnection
 from .providers import Providers, open_http_client
-from .recovery import interrupt_for_recovery
+from .recovery import interrupt_for_recovery, recover_desktop_work
 from .runtime import Agent
 from .transport import LocalSessionServer, SessionWriterActive, exclusive_session_writer
 from ..storage import Store
@@ -72,13 +73,15 @@ async def _serve(store, token, port, model, desktop=False):
                                         direct=desktop_direct.get() if desktop else None,
                                         permission_mode=desktop_permission_mode.get(),
                                         coordinator=True, cooperating_writer=cooperating_writer,
+                                        code_checkpoint=desktop,
                                         execution_has_ended=execution_has_ended if cooperating_writer else None,
                                         **workspace_context)
 
-            if provider_runtime:
-                async with open_http_client(provider["network_mode"], provider["proxy_url"]) as scoped_client:
-                    return await run(Agent(store, scoped_client))
-            return await run(agent)
+            async with AsyncExitStack() as stack:
+                backup = await providers.fallback_runtime(config, store, client, stack)
+                primary = (await stack.enter_async_context(open_http_client(provider["network_mode"], provider["proxy_url"]))
+                           if provider_runtime else client)
+                return await run(Agent(store, primary, fallback=backup))
 
         bridge = DesktopSessionServer(store, token, dispatch, client) if desktop else None
         server = await (bridge or LocalSessionServer(store, token, dispatch)).start(port)
@@ -122,6 +125,8 @@ def main():
             if args.model and args.model not in store.settings("models"):
                 parser.error("--model 必须是已保存的模型连接名称")
             interrupt_for_recovery(store)
+            if args.desktop_bridge:
+                recover_desktop_work(store)
             store.interrupt_transport_submissions()
             asyncio.run(_serve(store, token, args.port, args.model, args.desktop_bridge))
     except SessionWriterActive:

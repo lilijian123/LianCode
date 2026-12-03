@@ -1,6 +1,42 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildConversation, commandHints } from '../src/session.ts';
+import { buildConversation, commandHints, mergeSessionFrame } from '../src/session.ts';
+
+test('binds a checkpoint to its user message even after internal steering messages', () => {
+  const messages = [
+    {role: 'user', content: '第一轮'},
+    {role: 'user', content: '内部继续条件'},
+    {role: 'assistant', content: '第一轮完成'},
+    {role: 'user', content: '第二轮'},
+    {role: 'assistant', content: '已编辑'},
+  ];
+  const events = [
+    {seq: 1, kind: 'run_started', data: {run: 11, model: 'primary'}},
+    {seq: 2, kind: 'run_user_message', data: {run: 11, message: 101}},
+    {seq: 3, kind: 'run_started', data: {run: 12, model: 'primary'}},
+    {seq: 4, kind: 'run_user_message', data: {run: 12, message: 104}},
+    {seq: 5, kind: 'model_fallback', data: {model: 'backup'}},
+    {seq: 6, kind: 'round_checkpoint', data: {run: 12}},
+  ];
+  const ids = [101, 102, 103, 104, 105];
+  const turns = buildConversation(messages, events, false, ids);
+  assert.deepEqual(turns.map(turn => turn.checkpoint), [undefined, undefined, 12]);
+  assert.equal(turns[2].model, 'backup');
+  const restored = buildConversation(messages, [...events, {seq: 7, kind: 'rollback_applied', data: {run: 12}}], false, ids);
+  assert.equal(restored[2].checkpoint, undefined);
+});
+
+test('accepts ordered reconnect events once even when events for other tasks create sequence gaps', () => {
+  const snapshot = {task: {id: 4, title: '测试', project: 'test'}, active: true, messages: [], approval: null};
+  const first = {seq: 2, kind: 'text', data: '第一段'};
+  const second = {seq: 7, kind: 'text', data: '第二段'};
+  const before = mergeSessionFrame(null, {from_seq: 0, snapshot: {...snapshot, event_seq: 2}, events: [first]});
+  const reconnect = {from_seq: 0, snapshot: {...snapshot, active: false, event_seq: 7}, events: [first, second]};
+  const after = mergeSessionFrame(before, reconnect);
+  assert.deepEqual(after.events.map(event => event.seq), [2, 7]);
+  assert.strictEqual(mergeSessionFrame(after, reconnect), after);
+  assert.throws(() => mergeSessionFrame(before, {...reconnect, from_seq: 4, events: [second]}));
+});
 
 test('direct tool output stays in tool history instead of appearing as an assistant message', () => {
   const turns = buildConversation([

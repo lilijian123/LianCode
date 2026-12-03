@@ -21,8 +21,10 @@ def memory_terms(text):
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self.event_changed = lambda task: None
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path)) as db, db:
+        with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks (
                     id INTEGER PRIMARY KEY, project TEXT, title TEXT
@@ -42,6 +44,7 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS messages_task_id ON messages(task,id);
                 CREATE INDEX IF NOT EXISTS events_task_kind ON events(task,kind,id);
+                CREATE INDEX IF NOT EXISTS events_task_seq ON events(task,id);
                 CREATE TABLE IF NOT EXISTS session_submissions (
                     task INTEGER NOT NULL, request_id TEXT NOT NULL, prompt_hash TEXT NOT NULL,
                     PRIMARY KEY(task, request_id)
@@ -64,6 +67,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS memories_project ON memories(project,enabled,pinned);
                 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(terms);
             """)
+            db.execute("BEGIN IMMEDIATE")
             migrated = db.execute("SELECT 1 FROM settings WHERE category='schema' AND name='memory_v2'").fetchone()
             if not migrated:
                 legacy = db.execute("SELECT category,body FROM settings WHERE category LIKE 'memory:%' ORDER BY name")
@@ -74,8 +78,11 @@ class Store:
                                           text, item["enabled"], item["enabled"], "旧版记忆")
                 db.execute("INSERT INTO settings VALUES('schema','memory_v2','true')")
 
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=5.0)
+
     def _query(self, sql, values=()):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.row_factory = sqlite3.Row
             cursor = db.execute(sql, values)
             return cursor.fetchall() if cursor.description else cursor.lastrowid
@@ -110,6 +117,9 @@ class Store:
         return self._query("INSERT INTO runs(task,connection,status) VALUES(?,?,?)",
                            (task, json.dumps(connection, ensure_ascii=False), "运行中"))
 
+    def run_belongs_to_task(self, task, run):
+        return bool(self._query("SELECT 1 FROM runs WHERE id=? AND task=?", (run, task)))
+
     def state(self, task, run, status, detail=""):
         self._query("UPDATE runs SET status=? WHERE id=?", (status, run))
         self.event(task, run, "state", {"status": status, "detail": detail})
@@ -123,7 +133,7 @@ class Store:
         self._query("INSERT INTO tool_batches VALUES(?,?,?)", (run, task, json.dumps([message], ensure_ascii=False)))
 
     def record_tool_result(self, run, message):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             body = db.execute("SELECT body FROM tool_batches WHERE run=?", (run,)).fetchone()
             batch = json.loads(body[0])
@@ -131,7 +141,7 @@ class Store:
             db.execute("UPDATE tool_batches SET body=? WHERE run=?", (json.dumps(batch, ensure_ascii=False), run))
 
     def finish_tool_batch(self, run):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             pending = db.execute("SELECT task,body FROM tool_batches WHERE run=?", (run,)).fetchone()
             if pending is None:
@@ -151,7 +161,7 @@ class Store:
                            (task, json.dumps(message, ensure_ascii=False)))
 
     def add_messages(self, task, messages):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.executemany("INSERT INTO messages(task,body) VALUES(?,?)",
                            [(task, json.dumps(message, ensure_ascii=False)) for message in messages])
 
@@ -171,7 +181,7 @@ class Store:
         self._query("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)", (task, through_id, summary))
 
     def save_harness_checkpoint(self, task, project, *, planning=None, decisions=(), worktree=None, lease=None):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute("SELECT commit_seq FROM harness_checkpoints WHERE task=?", (task,)).fetchone()
             commit_seq = previous[0] + 1 if previous else 1
@@ -243,7 +253,7 @@ class Store:
                            (project, limit))
 
     def save_memory(self, project, key, title, body, enabled, pinned, source="手动"):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             return self._save_memory(db, project, key, title, body, enabled, pinned, source)
 
     @staticmethod
@@ -262,13 +272,14 @@ class Store:
         return key
 
     def delete_memory(self, project, key):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             if db.execute("DELETE FROM memories WHERE project=? AND id=?", (project, key)).rowcount:
                 db.execute("DELETE FROM memory_fts WHERE rowid=?", (key,))
 
     def event(self, task, run, kind, data):
         self._query("INSERT INTO events(task,run,kind,body) VALUES(?,?,?,?)",
                     (task, run, kind, json.dumps(data, ensure_ascii=False)))
+        self.event_changed(task)
 
     def events(self, task, kind=None):
         return [{"run": row["run"], "kind": row["kind"], "time": row["time"], "data": json.loads(row["body"])}
@@ -285,7 +296,7 @@ class Store:
         return self._query("SELECT COALESCE(MAX(id),0) FROM events WHERE task=?", (task,))[0][0]
 
     def register_submission(self, task, request_id, prompt_hash, *, active):
-        with closing(sqlite3.connect(self.path)) as db, db:
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT prompt_hash FROM session_submissions WHERE task=? AND request_id=?",
                                   (task, request_id)).fetchone()
@@ -296,6 +307,7 @@ class Store:
             db.execute("INSERT INTO session_submissions VALUES(?,?,?)", (task, request_id, prompt_hash))
             db.execute("INSERT INTO events(task,kind,body) VALUES(?,?,?)",
                        (task, "transport_submitted", json.dumps({"request_id": request_id})))
+        self.event_changed(task)
         return "accepted"
 
     def interrupt_transport_submissions(self):
@@ -315,6 +327,10 @@ class Store:
     def settings(self, category):
         return {row["name"]: json.loads(row["body"]) for row in self._query(
             "SELECT name,body FROM settings WHERE category=? ORDER BY name", (category,))}
+
+    def round_checkpoint(self, run):
+        rows = self._query("SELECT body FROM settings WHERE category='round_checkpoints' AND name=?", (str(run),))
+        return json.loads(rows[0]["body"]) if rows else None
 
     def save(self, category, name, data):
         self._query("INSERT OR REPLACE INTO settings VALUES(?,?,?)",

@@ -1,6 +1,11 @@
+import asyncio
 import json
+import math
 from dataclasses import dataclass
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
+from random import uniform
+from time import time
 
 import httpx
 
@@ -9,6 +14,12 @@ KEYRING_SERVICE = "LianCode/model"
 
 class ModelContextOverflow(ValueError):
     pass
+
+
+class IncompleteModelStream(ValueError):
+    def __init__(self, started):
+        super().__init__("模型输出中途截断，可从已保存的内容继续")
+        self.started = started
 
 
 @dataclass
@@ -23,6 +34,8 @@ class ModelConnection:
     units: int = 1_000_000
     context_tokens: int = 32_768
     max_rounds: int = 12
+    retries: int = 1
+    fallback: str = ""
 
     @property
     def url(self):
@@ -102,6 +115,8 @@ def _anthropic_delta(record, usage):
 
 
 def connection_error(error):
+    if isinstance(error, IncompleteModelStream):
+        return str(error)
     if isinstance(error, httpx.HTTPStatusError):
         status = error.response.status_code
         if status in (401, 403):
@@ -137,12 +152,52 @@ def validate_probe(config, response):
         raise ValueError("missing model reply")
 
 
+def transient_model_error(error):
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (408, 429, 500, 502, 503, 504)
+    if isinstance(error, IncompleteModelStream):
+        return not error.started
+    return isinstance(error, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError))
+
+
+async def retry_model(operation, retries, event=None):
+    for attempt in range(retries + 1):
+        try:
+            return await operation()
+        except (httpx.HTTPError, IncompleteModelStream) as error:
+            if attempt == retries or not transient_model_error(error):
+                raise
+            delay = uniform(0.25, 0.5) * 2**attempt
+            reason = type(error).__name__
+            if isinstance(error, httpx.HTTPStatusError):
+                reason = f"HTTP {error.response.status_code}"
+                if retry_after := error.response.headers.get("Retry-After"):
+                    try:
+                        wait = float(retry_after)
+                    except ValueError:
+                        try:
+                            wait = parsedate_to_datetime(retry_after).timestamp() - time()
+                        except (ValueError, OverflowError):
+                            wait = 0
+                    if math.isfinite(wait):
+                        if wait > 10:
+                            raise
+                        delay = max(delay, wait)
+            if event:
+                event("model_retry", {"reason": reason, "delay": delay, "attempt": attempt + 1})
+            await asyncio.sleep(delay)
+
+
 async def test_connection(client, config, secret):
     headers, body = connection_probe(config, secret)
-    try:
-        response = await client.post(config.url, headers=headers, json=body)
+
+    async def probe():
+        response = await client.post(config.url, headers=headers, json=body, timeout=10)
         response.raise_for_status()
         validate_probe(config, response)
+
+    try:
+        await retry_model(probe, config.retries)
     except (httpx.HTTPError, ValueError, AttributeError, TypeError) as error:
         return connection_error(error)
     return "连接成功"
@@ -161,6 +216,7 @@ async def stream(client, config, secret, messages, schemas, emit):
     usage = {}
     parts = []
     calls = {}
+    terminal = False
     async with client.stream("POST", config.url, headers=headers, json=payload) as response:
         if response.status_code in (400, 413, 422):
             detail = (await response.aread()).decode(errors="replace").lower()
@@ -169,31 +225,55 @@ async def stream(client, config, secret, messages, schemas, emit):
             )):
                 raise ModelContextOverflow("模型拒绝了过长的上下文")
         response.raise_for_status()
-        async for line in response.aiter_lines():
-            if not line.startswith("data:"):
-                continue
-            raw = line[5:].strip()
-            if raw == "[DONE]":
-                break
-            record = json.loads(raw)
-            if record.get("error"):
-                raise ValueError("stream error")
-            if anthropic:
-                delta = _anthropic_delta(record, usage)
-            else:
-                usage = record.get("usage") or usage
-                if not record.get("choices"):
+        try:
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
                     continue
-                delta = record["choices"][0].get("delta", {})
-            if content := delta.get("content"):
-                parts.append(content)
-                emit("text", content)
-            for chunk in delta.get("tool_calls", []):
-                call = calls.setdefault(chunk["index"], {"id": "", "type": "function",
-                                                          "function": {"name": "", "arguments": ""}})
-                call["id"] += chunk.get("id", "")
-                for field in ("name", "arguments"):
-                    call["function"][field] += chunk.get("function", {}).get(field) or ""
+                raw = line[5:].strip()
+                if raw == "[DONE]":
+                    terminal = True
+                    break
+                record = json.loads(raw)
+                if record.get("error"):
+                    raise IncompleteModelStream(bool(parts or calls))
+                if anthropic:
+                    if record.get("type") == "message_stop":
+                        terminal = True
+                        break
+                    if (record.get("delta") or {}).get("stop_reason") == "max_tokens":
+                        raise IncompleteModelStream(bool(parts or calls))
+                    delta = _anthropic_delta(record, usage)
+                else:
+                    usage = record.get("usage") or usage
+                    if not record.get("choices"):
+                        continue
+                    choice = record["choices"][0]
+                    delta = choice.get("delta") or {}
+                    finish = choice.get("finish_reason")
+                    terminal = terminal or finish in ("stop", "tool_calls", "function_call")
+                if content := delta.get("content"):
+                    parts.append(content)
+                    emit("text", content)
+                for chunk in delta.get("tool_calls", []):
+                    call = calls.setdefault(chunk["index"], {"id": "", "type": "function",
+                                                              "function": {"name": "", "arguments": ""}})
+                    call["id"] += chunk.get("id", "")
+                    for field in ("name", "arguments"):
+                        call["function"][field] += chunk.get("function", {}).get(field) or ""
+                if not anthropic and finish == "length":
+                    raise IncompleteModelStream(bool(parts or calls))
+        except httpx.RequestError as error:
+            if parts or calls:
+                raise IncompleteModelStream(True) from error
+            raise
+        except IncompleteModelStream:
+            raise
+        except (ValueError, AttributeError, KeyError, TypeError) as error:
+            raise IncompleteModelStream(bool(parts or calls)) from error
+    if not terminal:
+        raise IncompleteModelStream(bool(parts or calls))
+    if any(not call["id"] or not call["function"]["name"] for call in calls.values()):
+        raise IncompleteModelStream(True)
     if not parts and not calls:
         raise ValueError("empty model response")
     message = {"role": "assistant", "content": "".join(parts)}

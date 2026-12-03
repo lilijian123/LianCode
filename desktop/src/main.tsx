@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import {
   AppWindow, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, Code2, FolderOpen, FolderPlus, GitCompareArrows,
   MessageCircle, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Settings, ShieldAlert, ShieldCheck, ShieldQuestion,
@@ -19,9 +19,9 @@ import { ExtensionsPanel, MemoryPanel } from './extensions';
 import { ToolsPanel } from './tools';
 import { ThemeProvider, useTheme } from './theme';
 import type { Pane } from './panels';
-import { buildConversation, commandHints } from './session';
+import { buildConversation, commandHints, mergeSessionFrame } from './session';
 import { conversationMetrics, conversationModel } from './conversation-metrics';
-import type { CommandExtensions, Model, ProjectDetails, SessionEvent, Snapshot, Task, Workspace } from './session';
+import type { CommandExtensions, Model, ProjectDetails, RollbackFile, SessionFrame, SessionView, Task, Workspace } from './session';
 import './styles.css';
 
 const errorLabels: Record<string, string> = {
@@ -37,6 +37,7 @@ const errorLabels: Record<string, string> = {
   provider_storage_error: '无法保存供应商配置，请检查配置目录权限',
   invalid_model_catalog: '供应商返回的模型列表格式无法读取',
   workspace_storage_error: '无法写入工作区配置',
+  checkpoint_busy: '这个工作区正在执行任务，请在执行结束后回滚',
 };
 
 const permissionModes = {
@@ -78,15 +79,15 @@ function App() {
   const [task, setTask] = useState<number | null>(null);
   const [draftModel, setDraftModel] = useState<string>();
   const [savingModel, setSavingModel] = useState(false);
-  const [session, setSession] = useState<{snapshot: Snapshot; events: SessionEvent[]} | null>(null);
-  const [revision, setRevision] = useState(0);
+  const [session, setSession] = useState<SessionView | null>(null);
+  const [connected, setConnected] = useState(false);
   const [startup, setStartup] = useState(0);
   const [prompt, setPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [responding, setResponding] = useState(false);
-  const [pending, setPending] = useState<{task: number; prompt: string; previousTurns: number} | null>(null);
+  const [undo, setUndo] = useState<{task: number; run: number; files: RollbackFile[]; error?: string} | null>(null);
+  const [pending, setPending] = useState<{task: number; id: string; prompt: string; previousTurns: number} | null>(null);
   const [requestError, setRequestError] = useState('');
-  const [pollError, setPollError] = useState('');
   const [sidebar, setSidebar] = useState(true);
   const [pane, setPane] = useState<Pane | null>(null);
   const [transcript, setTranscript] = useState(false);
@@ -113,6 +114,7 @@ function App() {
   }
 
   useEffect(() => {
+    if (!connected || workspace) return;
     let cancelled = false;
     request<Workspace>({op: 'workspace'}).then(data => {
       if (cancelled) return;
@@ -122,42 +124,77 @@ function App() {
       setTask(data.selected_conversations[current] ?? null);
     }).catch(error => {if (!cancelled) showError(error);});
     return () => {cancelled = true;};
-  }, [startup]);
+  }, [connected, workspace, startup]);
 
   useEffect(() => {
-    if (task === null) return;
-    let cancelled = false;
+    let view: SessionView | null = null;
+    let streamId: string | undefined;
     let timer: number;
-    let events: SessionEvent[] = [];
-    let snapshot: Snapshot | null = null;
+    let delay = 250;
 
-    async function poll() {
-      try {
-        const next = await request<{events: SessionEvent[]}>({op: 'events', task, after: events.at(-1)?.seq ?? 0});
-        if (cancelled) return;
-        if (next.events.length || !snapshot || snapshot.active) {
-          const current = await request<Snapshot>({op: 'snapshot', task});
-          if (cancelled) return;
-          events = [...events, ...next.events];
-          snapshot = current;
-          setSession({snapshot, events});
-          if (!snapshot.active) {
-            setPending(previous => previous?.task === task ? null : previous);
+    function closeStream() {
+      window.clearTimeout(timer);
+      if (streamId) void invoke('desktop_stop_stream', {streamId}).catch(() => {});
+      streamId = undefined;
+    }
+
+    function connect() {
+      closeStream();
+      const id = crypto.randomUUID();
+      streamId = id;
+      const channel = new Channel<SessionFrame | {ok: true} | {ok: false; error: string}>();
+      function reconnect() {
+        if (streamId !== id) return;
+        closeStream();
+        setConnected(false);
+        timer = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 4000);
+      }
+      channel.onmessage = frame => {
+        if (streamId !== id) return;
+        if (!frame.ok) {
+          closeStream();
+          showError(errorLabels[frame.error] ?? frame.error);
+          return;
+        }
+        if ('snapshot' in frame) {
+          try {
+            const next = mergeSessionFrame(view, frame);
+            if (next !== view) {
+              view = next;
+              setSession(next);
+              const finished = new Set(frame.events.filter(event => event.kind === 'transport_finished')
+                .map(event => (event.data as {request_id: string}).request_id));
+              setPending(previous => previous?.task === task && finished.has(previous.id) ? null : previous);
+            }
+          } catch {
+            reconnect();
+            return;
           }
         }
-        setPollError('');
-      } catch (error) {
-        if (!cancelled) setPollError(error instanceof Error ? error.message : String(error));
-      }
-      if (!cancelled) timer = window.setTimeout(poll, snapshot?.active ? 220 : 700);
+        delay = 250;
+        setConnected(true);
+      };
+      void invoke('desktop_session_stream', {task, lastSeq: view?.snapshot.event_seq ?? 0,
+        streamId: id, channel}).then(reconnect, reconnect);
     }
-    void poll();
-    return () => {cancelled = true; window.clearTimeout(timer);};
-  }, [task, revision]);
+
+    function onVisibility() {
+      if (document.visibilityState === 'visible') connect();
+    }
+    setSession(null);
+    connect();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      closeStream();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [task]);
 
   const currentSession = session?.snapshot.task.id === task ? session : null;
   const events = currentSession?.events ?? [];
-  const latestRun = events.findLast(event => event.kind === 'run_started')?.data as {connection?: string} | undefined;
+  const latestRunEvent = events.findLast(event => event.kind === 'run_started');
+  const latestRun = latestRunEvent?.data as {connection?: string} | undefined;
   const model = workspace ? conversationModel(workspace.models, workspace.current_model,
     task === null ? draftModel : workspace.conversation_models?.[task], latestRun?.connection) : '';
   const selectedModel = workspace?.models.find(item => item.name === model);
@@ -165,12 +202,16 @@ function App() {
   const active = Boolean(currentSession?.snapshot.active || pending?.task === task);
   const approval = currentSession?.snapshot.approval;
   const lastError = events.findLast(event => event.kind === 'transport_error');
-  const outcome = events.findLast(event => event.kind === 'transport_finished' || event.kind === 'state');
+  const outcome = events.findLast(event =>
+    event.kind === 'transport_finished' || event.kind === 'state' || event.kind === 'sidecar_work_interrupted');
   const status = approval ? '等待审批' : active ? `运行中 · ${toolActivitySummary(events)}`
     : (outcome?.data as {status?: string} | undefined)?.status ?? '就绪';
   const currentTask = workspace?.tasks.find(item => item.id === task);
   const projectName = (path: string) => path === FREE_PROJECT ? '自由对话' : workspace?.project_details?.[path]?.name ?? baseName(path);
-  const turns = currentSession ? buildConversation(currentSession.snapshot.messages, events, active) : [];
+  const turns = currentSession ? buildConversation(currentSession.snapshot.messages, events, active,
+    currentSession.snapshot.message_ids) : [];
+  const retryableReply = status === '失败' && latestRunEvent && events.findLast(event => event.seq > latestRunEvent.seq &&
+    (event.kind === 'model_incomplete' || event.kind === 'model_format_retry'));
   const pendingPrompt = pending?.task === task && turns.length <= pending.previousTurns ? pending.prompt : '';
   const empty = turns.length === 0 && !pendingPrompt;
 
@@ -190,6 +231,7 @@ function App() {
       if (event.key === 'Escape') {
         if (workspaceMenu) setWorkspaceMenu(null);
         else if (workspaceAction) setWorkspaceAction(null);
+        else if (undo && !responding) setUndo(null);
         else if (editor) setEditor(null);
         else if (commands) setCommands(null);
         else if (management) setManagement(null);
@@ -200,7 +242,7 @@ function App() {
         else if (transcript) setTranscript(false);
         else setPane(null);
       }
-      if (management || settings || rename !== null || editor || workspaceAction) return;
+      if (management || settings || rename !== null || editor || workspaceAction || undo) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 't') {
         event.preventDefault();
         if (task !== null) setTranscript(value => !value);
@@ -217,11 +259,12 @@ function App() {
     }
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
-  }, [commands, management, picker, settings, legacySettings, rename, project, submitting, transcript, task, editor, workspaceAction, workspaceMenu]);
+  }, [commands, management, picker, settings, legacySettings, rename, project, submitting, transcript, task,
+    editor, workspaceAction, workspaceMenu, undo, responding]);
 
   async function select(nextProject: string, nextTask: number | null) {
     setRequestError('');
-    setPollError('');
+    setUndo(null);
     if (watching.current !== nextTask) {
       stickToBottom.current = true;
     }
@@ -288,11 +331,12 @@ function App() {
 
   async function send(input = prompt, direct?: {name: string; arguments: Record<string, unknown>}) {
     const text = input.trim();
-    if (!text || !project || !model || active || submitting || savingModel) return false;
+    if (!connected || !text || !project || !model || active || submitting || savingModel) return false;
     setCommands(null);
     setRequestError('');
     setSubmitting(true);
     let destination = task;
+    const id = crypto.randomUUID();
     try {
       if (destination === null) {
         const title = Array.from(text.split('\n')[0]).slice(0, 40).join('');
@@ -303,15 +347,15 @@ function App() {
           selected_conversations: {...data.selected_conversations, [project]: created.id}});
         setTask(destination);
       }
-      await request({op: 'submit', task: destination, prompt: text, model, permission_mode: permissionMode,
-        ...(direct && {direct}), request_id: crypto.randomUUID()});
       stickToBottom.current = true;
-      setPending({task: destination, prompt: text, previousTurns: turns.length});
+      setPending({task: destination, id, prompt: text, previousTurns: turns.length});
+      await request({op: 'submit', task: destination, prompt: text, model, permission_mode: permissionMode,
+        ...(direct && {direct}), request_id: id});
       if (!direct) setPrompt(previous => previous.trim() === text ? '' : previous);
-      setRevision(value => value + 1);
       if (direct) setManagement(null);
       return true;
     } catch (error) {
+      setPending(previous => previous?.id === id ? null : previous);
       showError(error);
       return false;
     } finally {
@@ -324,9 +368,35 @@ function App() {
     setResponding(true);
     try {
       await request({...operation, task});
-      setRevision(value => value + 1);
     } catch (error) {
       showError(error);
+    } finally {
+      setResponding(false);
+    }
+  }
+
+  async function previewRollback(run: number) {
+    if (task === null) return;
+    setRequestError('');
+    setResponding(true);
+    try {
+      const {files} = await request<{files: RollbackFile[]}>({op: 'rollback_preview', task, run});
+      if (watching.current === task) setUndo({task, run, files});
+    } catch (error) {
+      showError(error);
+    } finally {
+      setResponding(false);
+    }
+  }
+
+  async function applyRollback() {
+    if (!undo) return;
+    setResponding(true);
+    try {
+      await request({op: 'rollback_apply', task: undo.task, run: undo.run});
+      setUndo(null);
+    } catch (error) {
+      setUndo({...undo, error: error instanceof Error ? error.message : String(error)});
     } finally {
       setResponding(false);
     }
@@ -467,15 +537,19 @@ function App() {
         {!empty && <div className="turns">
           {turns.map((turn, index) => <section className="turn" key={index}>
             <div className="user-message"><span>你</span><div>{turn.prompt}</div></div>
-            {(turn.answer || (active && index === turns.length - 1 && !pendingPrompt)) &&
+            {(turn.answer || turn.checkpoint || (active && index === turns.length - 1 && !pendingPrompt)) &&
               <div className="assistant-message">
                 <div className="assistant-label"><span><Code2 size={15}/></span> Harness
-                  {turn.model && <small title={turn.model}>{turn.model}</small>}
+                  {turn.model && <small title={turn.model}>{turn.model}{turn.fallback ? ' · 备用模型' : ''}</small>}
                   {active && index === turns.length - 1 && !pendingPrompt && <i className="running-dot"/>}</div>
                 {turn.answer && <div className="markdown">
                   <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={['img']}
                     components={{a: ({children, href}) => <span className="markdown-link" title={href}>{children}</span>}}>{turn.answer}</ReactMarkdown>
                 </div>}
+                {turn.checkpoint !== undefined && <button type="button" className="secondary-button"
+                  disabled={!connected || active || responding} onClick={() => void previewRollback(turn.checkpoint!)}>
+                  回滚到此轮之前
+                </button>}
               </div>}
           </section>)}
           {pendingPrompt && <section className="turn"><div className="user-message"><span>你</span><div>{pendingPrompt}</div></div>
@@ -494,7 +568,7 @@ function App() {
 
       <div className="compose-area">
         <div className="compose-stack">
-          {approval && <section className="approval" aria-label="权限审批">
+          {approval && connected && <section className="approval" aria-label="权限审批">
             <div className="approval-heading"><ShieldAlert size={18}/> 权限审批</div>
             <ApprovalPreview description={approval.description}/>
             <div className="approval-actions">
@@ -505,9 +579,21 @@ function App() {
                 onClick={() => void command({op: 'approve', approval_id: approval.approval_id, allow: true})}>仅本次允许</button>
             </div>
           </section>}
-          {(requestError || pollError) && <div className="alert" role="alert"><CircleAlert size={17}/><span>{requestError || pollError}</span>
+          {!connected && <div className="alert" role="status"><CircleAlert size={17}/><span>正在重连本地服务…</span></div>}
+          {connected && retryableReply && <div className="alert" role="status">
+            <CircleAlert size={17}/><span>{retryableReply.kind === 'model_incomplete'
+              ? '模型输出中断，已保留收到的内容。' : '模型没有给出有效的工具参数。'}</span>
+            <button type="button" className="secondary-button" disabled={!model || submitting}
+              onClick={() => void send('请根据原始用户请求与已保存的回复和工具回执继续上一轮。先确认已完成的操作，补齐剩余内容或重新提交有效的工具参数。')}>继续 / 重试</button>
+          </div>}
+          {connected && status === '已中断' && <div className="alert" role="status">
+            <CircleAlert size={17}/><span>上次执行已中断。恢复后会先核对未确认的操作。</span>
+            <button type="button" className="secondary-button" disabled={!model || submitting}
+              onClick={() => void send('请从已保存的会话和任务状态继续上次中断的工作。先检查工具回执、工作区改动和团队状态，再决定后续操作。不要直接重复结果未知的操作。')}>恢复任务</button>
+          </div>}
+          {requestError && <div className="alert" role="alert"><CircleAlert size={17}/><span>{requestError}</span>
             {workspace
-              ? <button className="icon-button" aria-label="关闭提示" onClick={() => {setRequestError(''); setPollError('');}}><X size={16}/></button>
+              ? <button className="icon-button" aria-label="关闭提示" onClick={() => setRequestError('')}><X size={16}/></button>
               : <button className="secondary-button" onClick={() => {setRequestError(''); setStartup(value => value + 1);}}>重试</button>}
           </div>}
           {lastError && lastError.seq > (events.findLast(event => event.kind === 'transport_submitted')?.seq ?? 0) &&
@@ -548,9 +634,9 @@ function App() {
                 </select><ChevronDown size={13}/>
               </label>
               <span className="key-hint">Shift + Enter 换行</span>
-              {active ? <button type="button" className="send-button" disabled={responding} aria-label="停止执行"
+              {active ? <button type="button" className="send-button" disabled={!connected || responding} aria-label="停止执行"
                 title="停止执行" onClick={() => void command({op: 'stop'})}><Square size={15} fill="currentColor"/></button>
-                : <button className="send-button" disabled={!project || !model || !prompt.trim() || submitting || savingModel}
+                : <button className="send-button" disabled={!connected || !project || !model || !prompt.trim() || submitting || savingModel}
                   title="发送消息 (Enter)" aria-label="发送消息"><ArrowUp size={19}/></button>}
             </div>
           </form>
@@ -581,9 +667,10 @@ function App() {
     {(management === 'catalog' || management === 'results' || management === 'automation') && project &&
       <ToolsPanel view={management} project={project} task={task} model={model} active={active || submitting} events={events}
         request={request} submit={send} close={() => setManagement(null)}/>}
-    {settings && workspace && (!legacySettings ? <ProviderSettings request={request} running={active}
+    {settings && workspace && (!legacySettings ? <ProviderSettings request={request} running={active} fallbackModels={workspace.models}
       refresh={refreshModels} close={() => setSettings(false)} legacy={() => setLegacySettings(true)}/>
       : <ModelSettings models={workspace.models.filter(item => !item.name.startsWith('provider:'))} current={model} save={saveModel}
+      fallbackModels={workspace.models}
       test={async (config, secret, clear) => (await request<{message: string}>({op: 'test_model', ...modelArgs(config, secret, clear)})).message}
       close={() => setLegacySettings(false)}/>)}
     {picker && workspace && <div className="modal-backdrop" onMouseDown={event => {if (event.currentTarget === event.target) setPicker(false);}}>
@@ -638,6 +725,21 @@ function App() {
         }}><Trash2 size={15}/> {workspaceMenu.task ? '删除对话' : '删除项目'}</button>
       </div>
     </>}
+    {undo && <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="rollback-title">
+      <header className="modal-header"><h2 id="rollback-title">回滚到此轮之前</h2>
+        <button type="button" className="icon-button" aria-label="关闭回滚预览" disabled={responding}
+          onClick={() => setUndo(null)}><X size={18}/></button></header>
+      <p>还原以下文件在该轮开始前的内容。该轮新增的文件将移除。</p>
+      <ul className="rollback-files">{undo.files.map(file => <li key={file.path}>
+        <strong>{file.change}</strong> <code>{file.path}</code>{file.conflict && <span> · 该轮之后有变动</span>}
+      </li>)}</ul>
+      {undo.error && <p className="feedback" role="alert">{undo.error}</p>}
+      <footer className="modal-actions">
+        <button type="button" className="secondary-button" disabled={responding} onClick={() => setUndo(null)}>取消</button>
+        <button type="button" className="primary-button" disabled={!connected || responding || undo.files.some(file => file.conflict)}
+          onClick={() => void applyRollback()}>{responding ? '正在还原…' : '确认回滚'}</button>
+      </footer>
+    </section></div>}
     {workspaceAction && <div className="modal-backdrop"><form className="modal" role="dialog" aria-modal="true"
       aria-labelledby="workspace-action-title" onSubmit={event => {event.preventDefault(); void changeWorkspace();}}>
       <header className="modal-header"><h2 id="workspace-action-title">{workspaceAction.kind === 'move' ? '移动对话' : '确认删除'}</h2></header>

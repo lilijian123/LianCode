@@ -8,19 +8,19 @@ EXCLUDED = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".m
 INLINE_DIFF_LIMIT = 1024 * 1024
 
 
-def project_files(project, stop=None):
+def project_files(project, stop=None, *, skip=()):
     for root, dirs, files in os.walk(project):
         if stop is not None and stop.is_set():
             return
         folder = Path(root)
-        dirs[:] = sorted(name for name in dirs if name not in EXCLUDED and
+        dirs[:] = sorted(name for name in dirs if name not in EXCLUDED and folder / name not in skip and
                          not (folder / name).is_symlink() and
                          (folder / name).resolve().is_relative_to(project))
         for name in sorted(files):
             if stop is not None and stop.is_set():
                 return
             path = folder / name
-            if name != ".git" and not path.is_symlink() and path.resolve().is_relative_to(project) and path.is_file():
+            if name != ".git" and path not in skip and not path.is_symlink() and path.resolve().is_relative_to(project) and path.is_file():
                 yield path
 
 
@@ -76,11 +76,12 @@ def review(project, before, targets=None):
 
 
 class WorkspaceReview:
-    def __init__(self, project):
+    def __init__(self, project, checkpoint=None):
         self.project = project
         self.targets = set()
         self.before = {}
         self.whole = False
+        self.checkpoint = checkpoint
 
     async def capture(self, path):
         if self.whole or (path is not None and path in self.targets):
@@ -99,4 +100,6 @@ class WorkspaceReview:
     async def result(self):
         if not self.whole and not self.targets:
             return "本次未运行修改工作区的工具，工具无文件变更"
+        if self.checkpoint:
+            return await asyncio.to_thread(lambda: review(self.project, self.before, self.checkpoint.files()))
         return await asyncio.to_thread(review, self.project, self.before, None if self.whole else self.targets)

@@ -1,14 +1,19 @@
 import asyncio
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from keyring.backend import KeyringBackend
 
 from liancode.agent.transport import exclusive_session_writer
+from liancode.collaboration import Teams
+from liancode.orchestration import Planning
 from liancode.storage import Store
 
 
@@ -37,6 +42,10 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.project.mkdir()
         self.database = self.workspace / "data" / "liancode.db"
         self.token = "bridge-test-token"
+        await self.start_bridge()
+        self.addAsyncCleanup(self.stop_bridge)
+
+    async def start_bridge(self):
         self.process = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "liancode.agent.sidecar", "--desktop-bridge",
             "--store", str(self.database), "--port", "0",
@@ -45,7 +54,6 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                      PYTHON_KEYRING_BACKEND="test_desktop_bridge.TemporaryKeyring",
                      LIANCODE_HARNESS_HOME=str(self.workspace / ".harness")),
         )
-        self.addAsyncCleanup(self.stop_bridge)
         line = await asyncio.wait_for(self.process.stdout.readline(), 10)
         self.assertTrue(line, (await self.process.stderr.read()).decode(errors="replace") if not line else "")
         address = json.loads(line)
@@ -61,6 +69,114 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.process.kill()
             await self.process.wait()
             raise
+
+    async def subscribe(self, task, last_seq):
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        self.addCleanup(writer.close)
+        writer.write(json.dumps({"op": "auth", "token": self.token}).encode() + b"\n")
+        self.assertEqual(json.loads(await asyncio.wait_for(reader.readline(), 5)), {"ok": True})
+        writer.write(json.dumps({"op": "subscribe", "task": task, "last_seq": last_seq}).encode() + b"\n")
+        await writer.drain()
+        return reader, writer
+
+    async def test_subscription_replays_events_and_reconciles_approval_after_restart(self):
+        await self.request("add_project", path=str(self.project))
+        task = (await self.request("new_task", project=str(self.project), title="重启恢复"))["task"]["id"]
+        config = {"name": "test", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture"}
+        self.assertTrue((await self.request("save_model", config=config))["ok"])
+
+        async def until(reader, condition, replay=None):
+            async with asyncio.timeout(10):
+                while line := await reader.readline():
+                    frame = json.loads(line)
+                    self.assertTrue(frame["ok"], frame)
+                    if replay is not None:
+                        replay.extend(frame.get("events", []))
+                    if "snapshot" in frame and condition(frame["snapshot"]):
+                        return frame
+            self.fail("会话推送在收到目标状态前关闭")
+
+        reader, writer = await self.subscribe(task, 0)
+        initial = await until(reader, lambda snapshot: not snapshot["active"])
+        cursor = initial["snapshot"]["event_seq"]
+        writer.close()
+        await writer.wait_closed()
+        self.assertTrue((await self.request("submit", task=task, model="test", request_id="before-crash",
+                                            prompt="写文件",
+                                            direct={"name": "write_file", "arguments": {
+                                                "path": "sample.txt", "text": "内容"}}))["ok"])
+        reader, _ = await self.subscribe(task, cursor)
+        seen = []
+        approval = await until(reader, lambda snapshot: snapshot["approval"], seen)
+        approval_cursor = approval["snapshot"]["event_seq"]
+        self.assertGreater(approval_cursor, cursor)
+        self.assertEqual([event["seq"] for event in seen], sorted({event["seq"] for event in seen}))
+        self.assertEqual(seen, (await self.request("events", task=task, after=cursor))["events"])
+        store = Store(self.database)
+        store.save("collaboration:jobs", str(task), {
+            "job": {"id": "job", "label": "未完成命令", "status": "running", "notified": False},
+        })
+        planning = Planning(store, self.project, task)
+        planned = planning.create("中断的团队任务")["id"]
+        team = Teams(store, task, planning)
+        team.spawn("worker", "developer", require_plan=False)
+        self.assertEqual(team.claim_ready("worker")["task_id"], planned)
+
+        self.process.kill()
+        await self.process.wait()
+        await self.start_bridge()
+        reader, _ = await self.subscribe(task, approval_cursor)
+        recovered = await until(reader, lambda snapshot: not snapshot["active"])
+        self.assertIsNone(recovered["snapshot"]["approval"])
+        events = recovered["events"]
+        self.assertEqual(events, (await self.request("events", task=task, after=approval_cursor))["events"])
+        self.assertEqual(events[-1]["data"]["status"], "已中断")
+        self.assertFalse((self.project / "sample.txt").exists())
+        job = store.settings("collaboration:jobs")[str(task)]["job"]
+        self.assertEqual(job["status"], "interrupted")
+        self.assertEqual(job["result_sequence"], 1)
+        self.assertEqual(team.list()[0]["status"], "interrupted")
+        self.assertEqual([claim["task_id"] for claim in team.expired_claims()], [planned])
+
+    async def test_sqlite_reader_keeps_working_while_another_connection_writes(self):
+        store = Store(self.database)
+        with closing(sqlite3.connect(self.database)) as writer, writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            writer.execute("INSERT INTO tasks(project,title) VALUES(?,?)", (str(self.project), "尚未提交"))
+            self.assertEqual((await self.request("list_tasks"))["tasks"], [])
+            with closing(store.connect()) as reader:
+                self.assertEqual(reader.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                self.assertGreater(reader.execute("PRAGMA busy_timeout").fetchone()[0], 0)
+
+    async def test_completed_turn_can_be_previewed_and_rolled_back_by_its_owner(self):
+        store = Store(self.database)
+        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        task = store.new_task(str(self.project), "回滚")
+        another = store.new_task(str(self.project), "其他对话")
+        config = {"name": "test", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture"}
+        self.assertTrue((await self.request("save_model", config=config))["ok"])
+        target = self.project / "work.txt"
+        target.write_bytes(b"before\r\n")
+        self.assertTrue((await self.request("submit", task=task, model="test", request_id="rollback-source",
+                                            prompt="修改文件", permission_mode="assist",
+                                            direct={"name": "write_file", "arguments": {
+                                                "path": "work.txt", "text": "after"}}))["ok"])
+        reader, _ = await self.subscribe(task, 0)
+        async with asyncio.timeout(10):
+            while line := await reader.readline():
+                frame = json.loads(line)
+                if not frame.get("snapshot", {}).get("active", True):
+                    break
+        self.assertEqual(target.read_bytes(), b"after")
+        run = store.events(task, "round_checkpoint")[0]["data"]["run"]
+        self.assertEqual(await self.request("rollback_preview", task=another, run=run),
+                         {"ok": False, "error": "task_not_found"})
+        expected = [{"path": "work.txt", "change": "修改", "conflict": False}]
+        self.assertEqual(await self.request("rollback_preview", task=task, run=run), {"ok": True, "files": expected})
+        self.assertEqual(target.read_bytes(), b"after")
+        self.assertEqual(await self.request("rollback_apply", task=task, run=run), {"ok": True, "files": expected})
+        self.assertEqual(target.read_bytes(), b"before\r\n")
+        self.assertEqual(len(store.events(task, "rollback_applied")), 1)
 
     async def request(self, op, *, authenticated=True, **fields):
         reader, writer = await asyncio.open_connection(self.host, self.port)

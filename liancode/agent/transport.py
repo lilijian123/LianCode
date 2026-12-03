@@ -67,6 +67,8 @@ class LocalSessionServer:
         self._dispatch = dispatch
         self._runs: dict[int, asyncio.Task[str]] = {}
         self._approvals: dict[int, tuple[Approval, asyncio.Future[bool | ApprovalChoice]]] = {}
+        self._subscribers: dict[int | None, set[asyncio.Event]] = {}
+        store.event_changed = self._notify
 
     async def start(self, port: int = 0) -> asyncio.Server:
         return await asyncio.start_server(self._connection, "127.0.0.1", port)
@@ -83,6 +85,9 @@ class LocalSessionServer:
                     token = request.get("token") if isinstance(request, dict) and request.get("op") == "auth" else None
                     authenticated = isinstance(token, str) and token.isascii() and compare_digest(self._token, token)
                     response = {"ok": True} if authenticated else {"ok": False, "error": "unauthorized"}
+                elif isinstance(request, dict) and request.get("op") == "subscribe":
+                    await self._subscribe(request, reader, writer)
+                    break
                 elif isinstance(request, dict):
                     response = await self._respond(request)
                 else:
@@ -98,14 +103,63 @@ class LocalSessionServer:
             with suppress(ConnectionError):
                 await writer.wait_closed()
 
+    def _notify(self, task):
+        for changed in self._subscribers.get(task, ()):
+            changed.set()
+
+    async def _subscribe(self, request, reader, writer):
+        task, after = request.get("task"), request.get("last_seq", 0)
+        if ((task is not None and (type(task) is not int or not 0 < task < 2**53))
+                or type(after) is not int or not 0 <= after < 2**53):
+            writer.write(b'{"ok":false,"error":"invalid_request"}\n')
+            await writer.drain()
+            return
+
+        changed = asyncio.Event()
+        subscribers = self._subscribers.setdefault(task, set())
+        subscribers.add(changed)
+        try:
+            while not reader.at_eof():
+                changed.clear()
+                if task is None:
+                    frame = {"ok": True}
+                else:
+                    snapshot = await self._respond({"op": "snapshot", "task": task})
+                    if snapshot["ok"]:
+                        events = self.store.event_records(task, after)
+                        frame = {"ok": True, "from_seq": after, "snapshot": snapshot, "events": events}
+                        after = snapshot["event_seq"]
+                    else:
+                        frame = snapshot
+                writer.write(json.dumps(frame).encode() + b"\n")
+                await writer.drain()
+                if not frame["ok"]:
+                    return
+                while not reader.at_eof():
+                    try:
+                        await asyncio.wait_for(changed.wait(), 4)
+                        break
+                    except TimeoutError:
+                        writer.write(b'{"ok":true,"heartbeat":true}\n')
+                        await writer.drain()
+        finally:
+            subscribers.remove(changed)
+            if not subscribers:
+                del self._subscribers[task]
+
     async def _respond(self, request):
         return self._request(request)
 
     def _submission_hash(self, prompt, request):
         return sha256(prompt.encode()).hexdigest()
 
+    def _submission_busy(self, task, details):
+        return task in self._runs
+
     def _request(self, request):
         operation = request.get("op")
+        if operation == "ping":
+            return {"ok": True}
         if operation == "list_tasks":
             return {"ok": True, "tasks": self.store.task_catalog()}
         if operation not in ("submit", "snapshot", "events", "stop", "approve"):
@@ -120,8 +174,10 @@ class LocalSessionServer:
         active = self._runs.get(task)
         pending = self._approvals.get(task)
         if operation == "snapshot":
+            records = self.store.message_records(task)
             return {"ok": True, "task": details, "active": active is not None,
-                    "event_seq": self.store.event_cursor(task), "messages": self.store.messages(task),
+                    "event_seq": self.store.event_cursor(task), "messages": [body for _, body in records],
+                    "message_ids": [key for key, _ in records],
                     "approval": pending[0] if pending and not pending[1].done() else None}
         if operation == "events":
             after = request.get("after", 0)
@@ -155,7 +211,7 @@ class LocalSessionServer:
             request_id.encode()
         except UnicodeEncodeError:
             return {"ok": False, "error": "invalid_request"}
-        receipt = self.store.register_submission(task, request_id, prompt_hash, active=active is not None)
+        receipt = self.store.register_submission(task, request_id, prompt_hash, active=self._submission_busy(task, details))
         if receipt == "duplicate":
             return {"ok": True, "duplicate": True}
         if receipt != "accepted":

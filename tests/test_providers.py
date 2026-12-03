@@ -129,6 +129,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             {"type": "content_block_delta", "index": 1,
              "delta": {"type": "input_json_delta", "partial_json": '{"path":"file"}'}},
             {"type": "message_delta", "usage": {"output_tokens": 5}},
+            {"type": "message_stop"},
         ]
 
         def response(request):
@@ -164,7 +165,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
             def response(_):
                 return httpx.Response(200, text="data: " + json.dumps({
                     "choices": [{"delta": {"content": "ok"}}], "usage": data,
-                }))
+                }) + "\n\ndata: [DONE]\n\n")
             async with httpx.AsyncClient(transport=httpx.MockTransport(response)) as client:
                 _, usage = await stream(client, config, "", [], [], lambda *_: None)
             self.assertEqual(usage.get("cached_tokens"), expected)
@@ -199,7 +200,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         _, config, _ = self.providers.runtime(self.providers.current_model())
         reply = {"choices": [{"delta": {"content": "ok"}}], "usage": {"prompt_tokens": 100, "completion_tokens": 50}}
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(
-            200, text="data: " + json.dumps(reply)
+            200, text="data: " + json.dumps(reply) + "\n\ndata: [DONE]\n\n"
         ))) as client:
             _, usage = await stream(client, config, "", [], [], lambda *_: None)
         self.assertEqual((usage.get("cost"), usage.get("currency")), ("0.45", "CNY"))

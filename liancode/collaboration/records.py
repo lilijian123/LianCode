@@ -1,5 +1,4 @@
 import json
-import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 
@@ -15,7 +14,7 @@ class Records:
         self.scope = str(scope)
 
     def load(self):
-        with closing(sqlite3.connect(self.store.path)) as db:
+        with closing(self.store.connect()) as db:
             return self._read(db)
 
     def _read(self, db):
@@ -25,7 +24,7 @@ class Records:
 
     @contextmanager
     def change(self, with_db=False):
-        with closing(sqlite3.connect(self.store.path)) as db, db:
+        with closing(self.store.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             data = self._read(db)
             yield (data, db) if with_db else data

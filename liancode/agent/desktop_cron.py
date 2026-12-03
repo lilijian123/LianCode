@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import keyring
@@ -35,16 +36,18 @@ async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None
             prompt = "计划任务 · " + payload
             context = workspace.context(task["project"], task_id) if workspace else {}
             provider_runtime = providers.runtime(config.name) if providers else None
-            if provider_runtime:
-                provider, connection, secret = provider_runtime
-                async with open_http_client(provider["network_mode"], provider["proxy_url"]) as client:
-                    status = await Agent(store, client, agent.hooks).run(task_id, task["project"], connection,
-                                                                        secret, prompt, lambda *_: None,
-                                                                        unattended=True, **context)
-            else:
-                secret = keyring.get_password(KEYRING_SERVICE, config.name) or ""
-                status = await agent.run(task_id, task["project"], config, secret, prompt,
-                                         lambda *_: None, unattended=True, **context)
+            async with AsyncExitStack() as stack:
+                backup = await providers.fallback_runtime(config, store, agent.client, stack) if providers else None
+                if provider_runtime:
+                    provider, connection, secret = provider_runtime
+                    client = await stack.enter_async_context(open_http_client(provider["network_mode"], provider["proxy_url"]))
+                    runner = Agent(store, client, agent.hooks, fallback=backup)
+                else:
+                    connection = config
+                    secret = keyring.get_password(KEYRING_SERVICE, config.name) or ""
+                    runner = Agent(store, agent.client, agent.hooks, fallback=backup) if backup else agent
+                status = await runner.run(task_id, task["project"], connection, secret, prompt, lambda *_: None,
+                                          unattended=True, **context)
             if status == "已停止":
                 if poller.cancelling():
                     raise asyncio.CancelledError()
@@ -66,7 +69,8 @@ async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None
         return
 
 
-async def poll_schedules(store, runs, agent, *, providers=None, workspace=None):
+async def poll_schedules(store, runs, agent, *, providers=None, workspace=None, blocked=lambda: False):
     while True:
         await asyncio.sleep(15)
-        await run_due_schedule(store, runs, agent, providers=providers, workspace=workspace)
+        if not blocked():
+            await run_due_schedule(store, runs, agent, providers=providers, workspace=workspace)

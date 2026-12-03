@@ -3,5 +3,6 @@
   "identifier": "desktop-main",
   "description": "LianCode 本地桌面窗口",
   "windows": ["main", "workbench-*"],
-  "permissions": ["allow-desktop-request", "allow-pick-project", "allow-open-workbench-window"]
+  "permissions": ["allow-desktop-request", "allow-desktop-session-stream", "allow-desktop-stop-stream",
+    "allow-pick-project", "allow-open-workbench-window"]
 }

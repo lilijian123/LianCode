@@ -21,8 +21,9 @@ const blank = (): Provider => ({
   id: crypto.randomUUID(), name: '', preset: '', endpoint: '', protocol: 'openai', network_mode: 'system', proxy_url: '', models: [],
 });
 
-export function ProviderSettings({request, close, refresh, running, legacy}: {
+export function ProviderSettings({request, close, refresh, running, legacy, fallbackModels}: {
   request: Request; close: () => void; refresh: () => Promise<void>; running: boolean; legacy: () => void;
+  fallbackModels: {name: string; model: string; endpoint: string}[];
 }) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [active, setActive] = useState<string | null>(null);
@@ -226,15 +227,27 @@ export function ProviderSettings({request, close, refresh, running, legacy}: {
           </div>
           {selectedModel && <>
             <div className="provider-field-grid">
-              <label>测试与计价模型<select value={selectedModel.id} onChange={event => {
+              <label>测试与配置模型<select value={selectedModel.id} onChange={event => {
                 setTestModel(event.target.value); setDiagnostic(null);
               }}>
                 {draft.models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
               </select></label>
             </div>
             <details className="advanced" key={selectedModel.id}>
-              <summary>模型计价</summary>
+              <summary>模型重试、备用与计价</summary>
               <div>
+                <label>模型请求重试次数<input required type="number" min="0" max="5" step="1" value={selectedModel.retries ?? 1}
+                  onChange={event => setDraft({...draft, models: draft.models.map(item =>
+                    item.id === selectedModel.id ? {...item, retries: event.target.valueAsNumber} : item)})}/></label>
+                <label>备用模型<select value={selectedModel.fallback ?? ''} onChange={event =>
+                  setDraft({...draft, models: draft.models.map(item =>
+                    item.id === selectedModel.id ? {...item, fallback: event.target.value} : item)})}>
+                  <option value="">关闭自动切换</option>
+                  {draft.models.filter(item => item.id !== selectedModel.id).map(item =>
+                    <option key={item.id} value={`provider:${draft.id}:${item.id}`}>{item.id} · 当前供应商</option>)}
+                  {fallbackModels.filter(item => !item.name.startsWith(`provider:${draft.id}:`)).map(item =>
+                    <option key={item.name} value={item.name}>{item.model} · {item.endpoint}</option>)}
+                </select></label>
                 {([['input_price', '输入单价'], ['output_price', '输出单价'], ['currency', '币种'], ['units', '每单价的 Token 数']] as const)
                   .map(([field, label]) => <label key={field}>{label}
                     <input value={selectedModel[field] ?? ''} placeholder={field === 'units' ? '1000000' : field === 'currency' ? 'CNY 或 USD' : undefined}

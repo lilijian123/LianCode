@@ -6,11 +6,14 @@ from contextvars import ContextVar
 from dataclasses import asdict, fields
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from pathlib import Path
+from zipfile import BadZipFile
 
 import httpx
 import keyring
 
 from ..tools.permissions import PermissionMode
+from ..tools.checkpoint import rollback
 from .model import KEYRING_SERVICE, ModelConnection, test_connection
 from .desktop_cron import poll_schedules
 from .desktop_extensions import EXTENSION_OPERATIONS, respond_extensions
@@ -42,6 +45,7 @@ def _model_config(raw):
     if not (config.name and config.model and endpoint.host and endpoint.scheme in ("http", "https")
             and not endpoint.userinfo and not endpoint.query and not endpoint.fragment
             and config.protocol == "OpenAI Chat Completions"
+            and 0 <= config.retries <= 5 and config.fallback != config.name
             and min(config.units, config.context_tokens, config.max_rounds) > 0):
         raise ValueError
     for price in (config.input_price, config.output_price):
@@ -59,9 +63,50 @@ class DesktopSessionServer(LocalSessionServer):
         self.providers = Providers()
         self.workspace = DesktopWorkspace(store, self._runs)
         self._connections = set()
+        self._rollback_project = None
 
     async def poll_schedules(self, agent):
-        await poll_schedules(self.store, self._runs, agent, providers=self.providers, workspace=self.workspace)
+        await poll_schedules(self.store, self._runs, agent, providers=self.providers, workspace=self.workspace,
+                             blocked=lambda: self._rollback_project is not None)
+
+    def _submission_busy(self, task, details):
+        project = Path(details["project"]).resolve()
+        if self._rollback_project and (project.is_relative_to(self._rollback_project)
+                                       or self._rollback_project.is_relative_to(project)):
+            return True
+        for active in self._runs:
+            active_project = Path(self.store.task_details(active)["project"]).resolve()
+            if project.is_relative_to(active_project) or active_project.is_relative_to(project):
+                return True
+        return False
+
+    async def _rollback(self, operation, task, run):
+        if type(task) is not int or type(run) is not int or not 0 < run < 2**53 or not 0 < task < 2**53:
+            return {"ok": False, "error": "invalid_request"}
+        if not self.store.run_belongs_to_task(task, run) or not (details := self.store.task_details(task)):
+            return {"ok": False, "error": "task_not_found"}
+        project = Path(details["project"]).resolve()
+        apply = operation == "rollback_apply"
+        if self._submission_busy(task, details) or (apply and self._rollback_project):
+            return {"ok": False, "error": "checkpoint_busy"}
+        if apply:
+            self._rollback_project = project
+        worker = asyncio.create_task(asyncio.to_thread(rollback, self.store, project, run, apply=apply))
+        try:
+            files = await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
+        except (OSError, ValueError, BadZipFile) as error:
+            return {"ok": False, "error": str(error)}
+        finally:
+            if apply:
+                self._rollback_project = None
+        if apply:
+            self.store.add_message(task, {"role": "system", "content":
+                "用户已还原过此会话中的工作区文件。此处之前的工具记录反映当时的状态，继续工作前请核对实际文件。"})
+            self.store.event(task, run, "rollback_applied", {"run": run, "files": files})
+        return {"ok": True, "files": files}
 
     def _submission_hash(self, prompt, request):
         mode = desktop_permission_mode.get()
@@ -94,6 +139,8 @@ class DesktopSessionServer(LocalSessionServer):
         task = request.get("task")
         if type(task) is int and self.workspace.archived(task):
             return {"ok": False, "error": "task_not_found"}
+        if operation in ("rollback_preview", "rollback_apply"):
+            return await self._rollback(operation, task, request.get("run"))
         if request.get("project") == FREE_PROJECT and (operation in EXTENSION_OPERATIONS or operation in DESKTOP_TOOLS_OPS):
             request = dict(request, project="")
         if operation in EXTENSION_OPERATIONS:
@@ -185,11 +232,13 @@ class DesktopSessionServer(LocalSessionServer):
                     return {"ok": False, "error": "model_secret_required"}
             if operation == "test_model":
                 try:
-                    async with asyncio.timeout(60):
+                    async with asyncio.timeout(110):
                         message = await test_connection(self._client, config, "" if clear else secret)
                 except TimeoutError:
                     message = "连接异常（请求超时），请检查网络与服务状态"
                 return {"ok": True, "message": message}
+            if config.fallback and not self._has_model(config.fallback):
+                return {"ok": False, "error": "model_not_found"}
             if clear:
                 if keyring.get_password(KEYRING_SERVICE, config.name):
                     keyring.delete_password(KEYRING_SERVICE, config.name)

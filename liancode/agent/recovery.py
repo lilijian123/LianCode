@@ -1,5 +1,7 @@
 import json
 
+from ..collaboration import BackgroundJobs, Teams
+
 
 def _uncertain_batches(query, task_id=None):
     return query("""
@@ -14,6 +16,16 @@ def interrupt_for_recovery(store):
     for task_id, run, call_id in _uncertain_batches(store._query):
         store.event(task_id, run, "recovery_uncertain_tool", {"call_id": call_id})
     store.interrupt_unfinished()
+
+
+def recover_desktop_work(store):
+    """Reconcile persisted workers before desktop clients reconnect."""
+    for scope in store.settings("collaboration:jobs"):
+        if recovered := BackgroundJobs(store, scope).recover():
+            store.event(scope, None, "sidecar_work_interrupted", {"status": "已中断", "jobs": recovered})
+    for scope in store.settings("collaboration:team"):
+        if interrupted := Teams(store, scope).recover(expire_claims=True):
+            store.event(scope, None, "sidecar_work_interrupted", {"status": "已中断", "teammates": interrupted})
 
 
 def recovery_activity_reason(store, task_id, checkpoint, *, db=None):

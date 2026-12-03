@@ -1,5 +1,5 @@
 export type ProviderModel = {id: string; context_tokens: number | null; max_output_tokens: number | null;
-  input_price?: string; output_price?: string; currency?: string; units?: number};
+  input_price?: string; output_price?: string; currency?: string; units?: number; retries?: number; fallback?: string};
 export type Provider = {
   id: string; name: string; preset: string; endpoint: string; protocol: 'openai' | 'anthropic';
   network_mode: 'direct' | 'system' | 'custom'; proxy_url: string; models: ProviderModel[]; has_secret?: boolean;

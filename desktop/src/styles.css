@@ -434,6 +434,8 @@ p, h1, h2 {margin: 0;}
 .alert {background: var(--alert-bg); color: var(--alert); display: flex; gap: 7px; align-items: center;}
 .alert > svg {flex: none;}
 .alert span {margin-right: auto; overflow-wrap: anywhere;}
+.rollback-files {max-height: 320px; overflow: auto; padding-inline-start: 24px;}
+.rollback-files li {margin-block: 8px; overflow-wrap: anywhere;}
 .approval {background: var(--warning-bg); color: var(--warning); padding: 10px 12px;}
 .approval-heading {display: flex; align-items: center; gap: 7px; font-weight: 650;}
 .approval pre {color: var(--text); margin: 7px 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 125px; overflow: auto;}

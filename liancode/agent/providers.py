@@ -17,7 +17,7 @@ from urllib.request import getproxies, proxy_bypass
 import httpx
 import keyring
 
-from .model import KEYRING_SERVICE, ModelConnection, anthropic_headers, connection_probe, validate_probe
+from .model import KEYRING_SERVICE, ModelConnection, anthropic_headers, connection_probe, retry_model, validate_probe
 
 
 PROVIDER_OPERATIONS = {"provider_list", "provider_save", "provider_activate", "provider_discover", "provider_test"}
@@ -58,6 +58,16 @@ def _provider(raw):
         model_id = model["id"].strip()
         models[model_id] = {"id": model_id, "context_tokens": _positive(model.get("context_tokens")),
                             "max_output_tokens": _positive(model.get("max_output_tokens"))}
+        retries, fallback = model.get("retries", 1), model.get("fallback", "")
+        if type(retries) is not int or not 0 <= retries <= 5 or not isinstance(fallback, str):
+            raise ValueError
+        fallback = fallback.strip()
+        if fallback == f"provider:{identifier}:{model_id}":
+            raise ValueError
+        if retries != 1:
+            models[model_id]["retries"] = retries
+        if fallback:
+            models[model_id]["fallback"] = fallback
         for key in ("input_price", "output_price", "currency"):
             value = model.get(key, "")
             if not isinstance(value, str):
@@ -122,17 +132,20 @@ async def _diagnose(client, url, headers, provider, config=None, body=None):
         elif name.endswith((".start_tls.complete", ".start_tls.failed")) and tls_start:
             diagnostic["tls_ms"] = round((diagnostic["tls_ms"] or 0) + (perf_counter() - tls_start) * 1000, 1)
 
-    try:
+    async def request():
         async with client.stream("POST" if config else "GET", url, headers=headers, json=body,
                                  extensions={"trace": trace}) as response:
             diagnostic["http_status"] = response.status_code
-            if response.status_code in (401, 403):
-                diagnostic["error"] = "InvalidCredentials"
-            elif not response.is_success:
-                diagnostic["error"] = f"HTTP {response.status_code}"
-            elif config:
+            response.raise_for_status()
+            if config:
                 await response.aread()
                 validate_probe(config, response)
+
+    try:
+        await retry_model(request, config.retries if config else 0)
+    except httpx.HTTPStatusError as error:
+        code = error.response.status_code
+        diagnostic["error"] = "InvalidCredentials" if code in (401, 403) else f"HTTP {code}"
     except httpx.RequestError as error:
         diagnostic["error"] = _network_error(error)
     except (ValueError, AttributeError, TypeError):
@@ -199,7 +212,8 @@ class Providers:
                                else "OpenAI Chat Completions",
                                context_tokens=model["context_tokens"] or 32_768,
                                input_price=model.get("input_price", ""), output_price=model.get("output_price", ""),
-                               currency=model.get("currency", ""), units=model.get("units", 1_000_000))
+                               currency=model.get("currency", ""), units=model.get("units", 1_000_000),
+                               retries=model.get("retries", 1), fallback=model.get("fallback", ""))
 
     def runtime(self, name):
         if not name or not name.startswith("provider:") or name.count(":") < 2:
@@ -210,6 +224,21 @@ class Providers:
         if model:
             return provider, self.connection(provider, model), keyring.get_password(KEYRING_SERVICE,
                                                                                     f"provider:{identifier}") or ""
+        return None
+
+    async def fallback_runtime(self, primary, store, client, stack):
+        name = primary.fallback
+        if not name or name == primary.name:
+            return None
+        try:
+            if found := self.runtime(name):
+                provider, config, secret = found
+                scoped = await stack.enter_async_context(open_http_client(provider["network_mode"], provider["proxy_url"]))
+                return scoped, config, secret
+            if saved := store.settings("models").get(name):
+                return client, ModelConnection(**saved), keyring.get_password(KEYRING_SERVICE, name) or ""
+        except keyring.errors.KeyringError:
+            return None
         return None
 
     async def respond(self, operation, request):

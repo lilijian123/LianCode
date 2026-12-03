@@ -15,51 +15,42 @@ from ..memory.maintenance import register_memory_tools
 from ..memory.project import project_context_sections
 from ..orchestration import Planning
 from ..tools import ToolOutcome, Tools, WorkspaceReview, schema
+from ..tools.checkpoint import RoundCheckpoint
 from ..tools.permissions import ApprovalChoice, PermissionMode
 from .capabilities import Capabilities
-from .model import ModelContextOverflow, connection_error, stream
+from .model import IncompleteModelStream, ModelContextOverflow, connection_error, retry_model, stream, transient_model_error
 from .hooks import Hooks
 from .recovery import recover_expired_leases
 
 
 class Agent:
-    def __init__(self, store, client, hooks=None):
+    def __init__(self, store, client, hooks=None, *, fallback=None):
         self.store = store
         self.client = client
         self.hooks = hooks if hooks is not None else Hooks()
+        self.fallback = fallback
+        self._failed_over = False
 
     async def request(self, config, secret, messages, schemas, event, emit):
         request = await self.hooks.dispatch("BeforeModelRequest", {"messages": messages})
         messages = request["messages"]
-        emitted = False
-
-        def relay(kind, value):
-            nonlocal emitted
-            emitted = True
-            emit(kind, value)
-
-        try:
-            return await stream(self.client, config, secret, messages, schemas, relay)
-        except (httpx.HTTPStatusError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as error:
-            status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
-            if emitted or (status is not None and status not in (408, 429, 500, 502, 503, 504)):
-                raise
-            delay = 0.5
-            if status is not None and (retry_after := error.response.headers.get("Retry-After")):
-                try:
-                    delay = float(retry_after)
-                except ValueError:
-                    delay = float("inf")
-                if not 0 <= delay <= 10:
-                    raise error
-            event("model_retry", {"reason": f"HTTP {status}" if status is not None else type(error).__name__,
-                                  "delay": delay})
-            await asyncio.sleep(delay)
-            return await stream(self.client, config, secret, messages, schemas, relay)
+        if not self._failed_over:
+            try:
+                return await retry_model(lambda: stream(self.client, config, secret, messages, schemas, emit),
+                                         config.retries, event)
+            except (httpx.HTTPError, IncompleteModelStream) as error:
+                if not self.fallback or not transient_model_error(error):
+                    raise
+                self._failed_over = True
+                backup = self.fallback[1]
+                event("model_fallback", {"connection": backup.name, "model": backup.model, "from": config.name})
+        client, backup, key = self.fallback
+        message, usage = await retry_model(lambda: stream(client, backup, key, messages, schemas, emit), backup.retries, event)
+        return message, dict(usage, connection=backup.name, model=backup.model, context_limit=backup.context_tokens)
 
     async def run(self, task, project, config, secret, prompt, emit, *, approve=None, coordinator=False,
                   permission_mode: PermissionMode = "ask",
-                  execution_has_ended=None, cooperating_writer=False, **options):
+                  execution_has_ended=None, cooperating_writer=False, code_checkpoint=False, **options):
         source = "resume" if self.store.task_connection(task) else "startup"
         run = self.store.start(task, asdict(config))
 
@@ -85,7 +76,8 @@ class Agent:
                 return accepted
 
         project_path = Path(project).resolve()
-        workspace = WorkspaceReview(project_path)
+        checkpoint = RoundCheckpoint(self.store, project_path, run) if code_checkpoint and approve else None
+        workspace = WorkspaceReview(project_path, checkpoint)
         hooks = Hooks()
         hooks.callbacks.update({name: callbacks.copy() for name, callbacks in self.hooks.callbacks.items()})
         payload = {"task": task, "run": run, "project": str(project_path), "source": source}
@@ -98,6 +90,15 @@ class Agent:
         event("run_started", started)
         state("运行中")
         try:
+            if checkpoint:
+                capture = asyncio.create_task(asyncio.to_thread(checkpoint.capture))
+                try:
+                    await asyncio.shield(capture)
+                except asyncio.CancelledError:
+                    await asyncio.gather(capture, return_exceptions=True)
+                    raise
+                workspace.before = checkpoint.review_before
+                workspace.whole = True
             if approval:
                 await workspace.capture(None)
             if coordinator:
@@ -133,6 +134,8 @@ class Agent:
             submission = await hooks.dispatch("UserPromptSubmit", {"task": task, "project": project, "prompt": prompt})
             user_message = {"role": "user", "content": submission["prompt"]}
             user_id = self.store.add_message(task, user_message)
+            if code_checkpoint:
+                event("run_user_message", {"run": run, "message": user_id})
             await self.run_task(task, project_path, config, secret, event, state, emit, user_id, user_message,
                                 approve=approval, run=run, hooks=hooks, workspace=workspace,
                                 permission_mode=permission_mode,
@@ -162,6 +165,12 @@ class Agent:
                     event("review", await workspace.result())
                 except OSError as error:
                     event("review", f"无法生成文件差异：{error}")
+            if checkpoint:
+                try:
+                    if await asyncio.to_thread(checkpoint.finish):
+                        event("round_checkpoint", {"run": run})
+                except (OSError, ValueError) as error:
+                    event("round_checkpoint_error", {"detail": str(error)})
             state(status, detail)
         return status
 
@@ -365,31 +374,43 @@ class Agent:
                 event("compaction", {"status": "模型窗口已满，正在压缩后重试"})
                 recover_context = True
                 continue
-            except (asyncio.CancelledError, httpx.HTTPError, ValueError, KeyError, TypeError):
+            except (asyncio.CancelledError, httpx.HTTPError, ValueError, KeyError, TypeError) as error:
                 event("usage", {})
                 if partial:
                     save([{"role": "assistant", "content": "".join(partial)}])
+                if isinstance(error, IncompleteModelStream):
+                    event("model_incomplete", {"has_text": bool(partial)})
                 raise
             event("usage", usage)
             if prepare and journal and (input_tokens := usage.get("prompt_tokens")) is not None:
-                event("context_window", {"input_tokens": input_tokens, "limit": config.context_tokens,
+                event("context_window", {"input_tokens": input_tokens, "limit": usage.get("context_limit", config.context_tokens),
                                          "estimated": False, "cached_tokens": usage.get("cached_tokens")})
             rounds += 1
             recover_context = False
             group = [message]
             calls = message.get("tool_calls", [])
+            parsed = []
+            for call in calls:
+                function = call["function"]
+                try:
+                    arguments = json.loads(function["arguments"])
+                    if not isinstance(arguments, dict):
+                        raise ValueError("expected a JSON object")
+                except ValueError:
+                    # Some providers validate the stored tool-call arguments on the next request.
+                    function["arguments"], arguments = "{}", None
+                parsed.append(arguments)
             durable = bool(calls and journal)
             if durable:
                 self.store.start_tool_batch(*journal, message)
             if calls:
                 tool_batches += 1
             try:
-                for index, call in enumerate(calls):
+                for index, (call, arguments) in enumerate(zip(calls, parsed)):
                     name = call["function"]["name"]
-                    try:
-                        arguments = json.loads(call["function"]["arguments"])
-                    except ValueError:
-                        result = "工具参数必须是 JSON"
+                    if arguments is None:
+                        result = "工具参数必须是一个完整的 JSON 对象。请纠正参数后重新调用此工具。"
+                        event("model_format_retry", {"tool": name})
                     else:
                         result = await invoke(name, arguments, call_id=call["id"])
                     if index == len(calls) - 1 and capabilities and tool_batches % 3 == 0:
