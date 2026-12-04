@@ -1,0 +1,82 @@
+name: Desktop packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.artifact }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            artifact: liancode-windows-x64
+          - runner: macos-15
+            artifact: liancode-macos-arm64
+          - runner: macos-15-intel
+            artifact: liancode-macos-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Set up native Rust toolchain
+        run: rustup default stable
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS' && env.APPLE_CERTIFICATE != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+        uses: apple-actions/import-codesign-certs@v3
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      - run: npm --prefix desktop ci
+      - run: npm --prefix desktop test
+      - name: Build platform packages with Python
+        run: npm --prefix desktop run package:desktop -- --ci
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      - name: Check macOS bundle layout
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          apps=(desktop/src-tauri/target/release/bundle/macos/*.app)
+          app=${apps[0]}
+          test -d "$app"
+          "$app/Contents/Resources/python/bin/python3.13" -I -B -m liancode.agent.sidecar --help
+          codesign --verify --deep --strict "$app"
+      - name: Check Windows installers
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bundle = 'desktop/src-tauri/target/release/bundle'
+          $setup = Get-ChildItem "$bundle/nsis" -Filter '*setup.exe' | Select-Object -First 1
+          if (!$setup -or !(Get-ChildItem "$bundle/msi" -Filter '*.msi')) { throw 'Windows installers are missing' }
+          $dest = Join-Path $env:RUNNER_TEMP 'LianCode-smoke'
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/S', "/D=$dest" -Wait -PassThru -WindowStyle Hidden
+          if ($install.ExitCode -ne 0) { throw "NSIS exited with $($install.ExitCode)" }
+          & (Join-Path $dest 'python/python.exe') -I -B -m liancode.agent.sidecar --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          if-no-files-found: error
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*setup.exe
+            desktop/src-tauri/target/release/bundle/msi/*.msi
+            desktop/src-tauri/target/release/bundle/dmg/*.dmg

@@ -66,6 +66,44 @@ async function sessionServer(t, handle) {
 	return new LocalSessionClient(server.address().port, 'fixture-token', 42);
 }
 
+test('Ink 运行中可展开思考并排队或转向，空闲后能进入分支', async t => {
+	let active = true;
+	let events = [{seq: 1, kind: 'reasoning_delta', data: {text: '正在比对两种方案', elapsed_ms: 1200}}];
+	const requests = [];
+	const remote = await sessionServer(t, request => {
+		if (request.op === 'events') return {events: events.filter(event => event.seq > request.after)};
+		if (request.op === 'snapshot') return {
+			active: request.task === 42 && active, approval: null, message_ids: [15, 16],
+			messages: [{role: 'user', content: '原始任务'}, {role: 'assistant', content: '原始回复'}],
+		};
+		requests.push(request);
+		if (request.op === 'branch') return {task: {id: 43, project: 'fixture', title: '分支'}, prompt: null};
+		return {};
+	});
+	const ui = terminal(t, {remote}, 45);
+	await ui.waitFor('思考中');
+	assert.doesNotMatch(ui.frame(), /正在比对两种方案/);
+	await ui.key('/thinking');
+	await ui.key('\r');
+	await ui.waitFor('正在比对两种方案');
+	await ui.key('下一轮处理');
+	await ui.key('\r');
+	await ui.key('/steer 改为只读');
+	await ui.key('\r');
+	await waitUntil(() => requests.length === 2, () => JSON.stringify(requests));
+	assert.deepEqual(requests, [
+		{op: 'queue', prompt: '下一轮处理', task: 42},
+		{op: 'steer', prompt: '改为只读', task: 42},
+	]);
+	active = false;
+	events = [...events, {seq: 2, kind: 'transport_finished', data: {status: '已完成'}}];
+	await ui.waitFor('已完成');
+	await ui.key('/fork 1');
+	await ui.key('\r');
+	await ui.waitFor('任务 43');
+	assert.deepEqual(requests[2], {op: 'branch', message_id: 16, mode: 'fork', task: 42});
+});
+
 test('光标按字素移动和删除，多行粘贴与快捷换行插入光标', async t => {
 	let prompt;
 	const ui = terminal(t, {stream: async function* (value) {prompt = value; yield '收到草稿';}});

@@ -12,6 +12,21 @@ from liancode.storage import Store
 
 
 class ModelResilienceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_declared_no_tool_support_sends_a_plain_model_request(self):
+        def respond(request):
+            self.assertNotIn("tools", json.loads(request.content))
+            reply = json.dumps({"choices": [{"delta": {"content": "普通对话"}}]})
+            return httpx.Response(200, text=f"data: {reply}\n\ndata: [DONE]\n\n")
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "test.db")
+            task = store.new_task(directory, "无工具模型")
+            config = ModelConnection("test", "https://test.invalid/v1", "test", tool_calling=False)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                status = await Agent(store, client).run(task, directory, config, "", "你好", lambda *_: None)
+            self.assertEqual(status, "已完成")
+            self.assertEqual(store.messages(task)[-1]["content"], "普通对话")
+
     async def test_rate_limit_retries_for_stream_and_probe(self):
         for streaming in (False, True):
             with self.subTest(streaming=streaming):

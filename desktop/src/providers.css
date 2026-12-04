@@ -24,6 +24,9 @@
 .provider-models {margin: 6px 0; padding: 0; list-style: none;}
 .provider-models li {display: flex; align-items: center; gap: 5px; padding: 3px 4px; border-bottom: 1px solid var(--line); min-width: 0;}
 .provider-models code {flex: 1; min-width: 0; overflow-wrap: anywhere;}
+.provider-models .model-metadata {flex: 0 1 48%;}
+.provider-identity .model-metadata {margin-top: 4px;}
+.provider-identity .model-metadata small {white-space: normal;}
 .provider-limits {display: grid; text-align: right; font-size: 12px; line-height: 1.35;}
 .provider-grip {flex: none; color: var(--muted); cursor: grab;}
 .provider-form .provider-default {background: var(--accent-soft); color: var(--accent); padding: 2px 5px; border-radius: 5px;}

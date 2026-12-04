@@ -14,11 +14,14 @@ import keyring
 
 from ..tools.permissions import PermissionMode
 from ..tools.checkpoint import rollback
-from .model import KEYRING_SERVICE, ModelConnection, test_connection
+from .project_files import FILE_OPERATIONS, project_file_request
+from ..memory.attachments import context_choices, validate_attachments
+from .model import KEYRING_SERVICE, MODEL_CAPABILITIES, ModelConnection, test_connection
 from .desktop_cron import poll_schedules
 from .desktop_extensions import EXTENSION_OPERATIONS, respond_extensions
 from .desktop_tools import DESKTOP_TOOLS_OPS, desktop_tools_operation, direct_tool
 from .desktop_workspace import FREE_PROJECT, WORKSPACE_OPERATIONS, DesktopWorkspace
+from .desktop_preferences import PREFERENCE_OPERATIONS, budget_for, preferences
 from .providers import PROVIDER_OPERATIONS, Providers
 from .transport import LocalSessionServer
 
@@ -26,6 +29,7 @@ from .transport import LocalSessionServer
 # An accepted submit spawns a task that inherits these request values.
 desktop_model = ContextVar("desktop_model", default=None)
 desktop_direct = ContextVar("desktop_direct", default=None)
+desktop_attachments = ContextVar("desktop_attachments", default=())
 desktop_permission_mode: ContextVar[PermissionMode] = ContextVar("desktop_permission_mode", default="ask")
 MODEL_FIELDS = {field.name for field in fields(ModelConnection)}
 
@@ -35,7 +39,8 @@ def _model_config(raw):
         raise ValueError
     config = ModelConnection("", "", "")
     for key, value in raw.items():
-        if key not in MODEL_FIELDS or type(value) is not type(getattr(config, key)):
+        if key not in MODEL_FIELDS or (key in MODEL_CAPABILITIES and value is not None and type(value) is not bool
+                                       or key not in MODEL_CAPABILITIES and type(value) is not type(getattr(config, key))):
             raise ValueError
         if isinstance(value, str):
             value.encode()
@@ -62,12 +67,14 @@ class DesktopSessionServer(LocalSessionServer):
         self._client = client
         self.providers = Providers()
         self.workspace = DesktopWorkspace(store, self._runs)
+        self.on_branch = self.workspace.register_branch
         self._connections = set()
         self._rollback_project = None
 
     async def poll_schedules(self, agent):
         await poll_schedules(self.store, self._runs, agent, providers=self.providers, workspace=self.workspace,
-                             blocked=lambda: self._rollback_project is not None)
+                             blocked=lambda: self._rollback_project is not None,
+                             steering=self.steering, finish_inputs=self._finish_inputs)
 
     def _submission_busy(self, task, details):
         project = Path(details["project"]).resolve()
@@ -110,11 +117,14 @@ class DesktopSessionServer(LocalSessionServer):
 
     def _submission_hash(self, prompt, request):
         mode = desktop_permission_mode.get()
-        if mode == "ask" and "direct" not in request:
+        attachments = desktop_attachments.get()
+        if mode == "ask" and "direct" not in request and not attachments:
             return super()._submission_hash(prompt, request)
         fields = [prompt, desktop_direct.get()]
         if mode != "ask":
             fields.append(mode)
+        if attachments:
+            fields.append({"attachments": attachments})
         payload = json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()
         # Keep new permission modes distinct from existing UTF-8-only receipts.
         return sha256(payload if mode == "ask" else b"\xff" + payload).hexdigest()
@@ -139,8 +149,34 @@ class DesktopSessionServer(LocalSessionServer):
         task = request.get("task")
         if type(task) is int and self.workspace.archived(task):
             return {"ok": False, "error": "task_not_found"}
+        if operation in PREFERENCE_OPERATIONS:
+            return await preferences(self.store, self._client, operation, request)
+        if operation in FILE_OPERATIONS:
+            project = request.get("project")
+            if not isinstance(project, str) or project not in self.workspace.snapshot()["projects"]:
+                return {"ok": False, "error": "project_not_found"}
+            return await asyncio.to_thread(project_file_request, Path(project).resolve(), operation, request)
+        if operation == "snapshot":
+            snapshot = await super()._respond(request)
+            if snapshot["ok"]:
+                snapshot["budget"] = budget_for(self.store, task)
+            return snapshot
         if operation in ("rollback_preview", "rollback_apply"):
             return await self._rollback(operation, task, request.get("run"))
+        if operation == "context_search":
+            project, query = request.get("project"), request.get("query")
+            if not isinstance(project, str) or not isinstance(query, str) or len(query) > 512:
+                return {"ok": False, "error": "invalid_request"}
+            workspace = self.workspace.snapshot()
+            selected = type(task) is int and any(item["id"] == task and item["project"] == project
+                                                  for item in workspace["tasks"])
+            if project == FREE_PROJECT:
+                root = None
+            elif project in workspace["projects"] and Path(project).is_dir():
+                root = Path(project).resolve()
+            else:
+                return {"ok": False, "error": "project_not_found"}
+            return {"ok": True, "items": await asyncio.to_thread(context_choices, root, query, selected_task=selected)}
         if request.get("project") == FREE_PROJECT and (operation in EXTENSION_OPERATIONS or operation in DESKTOP_TOOLS_OPS):
             request = dict(request, project="")
         if operation in EXTENSION_OPERATIONS:
@@ -155,6 +191,7 @@ class DesktopSessionServer(LocalSessionServer):
         if operation == "workspace":
             ui = self.store.settings("ui")
             models = self.store.settings("models")
+            usable = bool(models) or self.providers.has_usable_connection()
             models.update(self.providers.connections())
             return {
                 "ok": True,
@@ -162,6 +199,7 @@ class DesktopSessionServer(LocalSessionServer):
                 "models": [{key: value for key, value in model.items() if key in MODEL_FIELDS}
                            for model in models.values()],
                 "current_model": self.providers.current_model() or ui.get("connection"),
+                "has_usable_model": usable,
                 "conversation_models": self.store.settings("conversation_models"),
             }
         if operation == "list_tasks":
@@ -193,15 +231,27 @@ class DesktopSessionServer(LocalSessionServer):
                     direct = direct_tool(request["direct"])
                 except ValueError:
                     return {"ok": False, "error": "invalid_request"}
+            try:
+                attachments = validate_attachments(request.get("attachments", []))
+            except (ValueError, UnicodeError) as error:
+                return {"ok": False, "error": str(error)}
+            if attachments and direct:
+                return {"ok": False, "error": "invalid_request"}
+            if any(item["kind"] == "image" for item in attachments):
+                saved = self.store.settings("models") | self.providers.connections()
+                if not saved.get(name, {}).get("vision"):
+                    return {"ok": False, "error": "vision_required"}
             selection = desktop_model.set(name)
             invocation = desktop_direct.set(direct)
             permission = desktop_permission_mode.set(mode)
+            references = desktop_attachments.set(attachments)
             try:
                 result = await super()._respond(request)
             finally:
                 desktop_model.reset(selection)
                 desktop_direct.reset(invocation)
                 desktop_permission_mode.reset(permission)
+                desktop_attachments.reset(references)
             if name is not None and result.get("ok") and not result.get("duplicate"):
                 self.store.save("conversation_models", str(task), name)
             return result

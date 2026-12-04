@@ -108,7 +108,58 @@ class Store:
 
     def task_connection(self, task):
         rows = self._query("SELECT connection FROM runs WHERE task=? ORDER BY id DESC LIMIT 1", (task,))
-        return json.loads(rows[0]["connection"]) if rows else None
+        return json.loads(rows[0]["connection"]) if rows else self.settings("branch_connections").get(str(task))
+
+    def branch_task(self, task, anchor, mode, prompt=None):
+        details = self.task_details(task)
+        records = self.message_records(task)
+        index = next((index for index, (key, _) in enumerate(records) if key == anchor), None)
+        if index is None:
+            raise ValueError("找不到这条消息")
+        message = records[index][1]
+        if mode == "fork":
+            if message["role"] != "assistant":
+                raise ValueError("请选择一条助手回复")
+            index += 1
+            while index < len(records) and records[index][1]["role"] == "tool":
+                index += 1
+        else:
+            if message["role"] != "user" or message.get("origin") in ("steer", "internal"):
+                raise ValueError("请选择一条用户消息")
+            prompt = message["content"] if mode == "regenerate" else prompt
+        connection = self.task_connection(task)
+        selected = self.settings("conversation_models").get(str(task))
+        with closing(self.connect()) as db, db:
+            title = details["title"] + (" · 分支" if mode == "fork" else " · 重发")
+            branch = db.execute("INSERT INTO tasks(project,title) VALUES(?,?)", (details["project"], title)).lastrowid
+            db.executemany("INSERT INTO messages(task,body) VALUES(?,?)",
+                           [(branch, json.dumps(body, ensure_ascii=False)) for _, body in records[:index]])
+            if connection:
+                db.execute("INSERT INTO settings VALUES('branch_connections',?,?)",
+                           (str(branch), json.dumps(connection, ensure_ascii=False)))
+            if selected:
+                db.execute("INSERT INTO settings VALUES('conversation_models',?,?)", (str(branch), json.dumps(selected)))
+        return {"id": branch, "project": details["project"], "title": title}, prompt
+
+    def session_inputs(self, task):
+        rows = self._query("SELECT body FROM settings WHERE category='session_inputs' AND name=?", (str(task),))
+        return json.loads(rows[0]["body"]) if rows else []
+
+    def apply_steering(self, task):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT body FROM settings WHERE category='session_inputs' AND name=?",
+                             (str(task),)).fetchone()
+            inputs = json.loads(row[0]) if row else []
+            pending = [item for item in inputs if item["kind"] == "steer"]
+            if not pending:
+                return []
+            messages = [{"role": "user", "content": item["prompt"], "origin": "steer"} for item in pending]
+            db.executemany("INSERT INTO messages(task,body) VALUES(?,?)",
+                           [(task, json.dumps(message, ensure_ascii=False)) for message in messages])
+            db.execute("UPDATE settings SET body=? WHERE category='session_inputs' AND name=?",
+                       (json.dumps([item for item in inputs if item["kind"] != "steer"], ensure_ascii=False), str(task)))
+        return list(zip(pending, messages))
 
     def projects(self):
         return [row[0] for row in self._query("SELECT DISTINCT project FROM tasks ORDER BY project")]

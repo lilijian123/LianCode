@@ -1,28 +1,27 @@
 import { useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, ReactNode } from 'react';
 import { Braces, Check, CircleAlert, Plus, X } from 'lucide-react';
 import { ExecutionActivity, FileReview } from './activity';
 import type { Model, SessionEvent } from './session';
+import { sessionSpend } from './conversation-metrics';
 import type { conversationMetrics } from './conversation-metrics';
+import {CapabilitySettings, ModelMetadata} from './model-metadata';
 import { ThemeSettings } from './theme';
 
 export { toolStatus } from './activity';
 
-export type Pane = 'review' | 'activity' | 'usage';
+export type Pane = 'files' | 'review' | 'activity' | 'usage';
 
-const labels: Record<Pane, string> = {review: '审阅', activity: '活动', usage: '用量'};
+const labels: Record<Pane, string> = {files: '文件', review: '审阅', activity: '活动', usage: '用量'};
 
-export function Inspector({pane, onPane, events, metrics, close}: {
+export function Inspector({pane, onPane, events, metrics, close, files}: {
   pane: Pane; onPane: (value: Pane) => void; events: SessionEvent[];
-  metrics: ReturnType<typeof conversationMetrics>; close: () => void;
+  metrics: ReturnType<typeof conversationMetrics>; close: () => void; files: ReactNode;
 }) {
   const usage = events.filter(event => event.kind === 'usage').map(event =>
     event.data as Partial<Record<'prompt_tokens' | 'completion_tokens' | 'total_tokens', number | null>>
       & {cost?: string; currency?: string});
-  const fees = new Map<string, number>();
-  for (const row of usage) {
-    if (row.cost && row.currency) fees.set(row.currency, (fees.get(row.currency) ?? 0) + Number(row.cost));
-  }
+  const spend = sessionSpend(events);
 
   return <aside className="inspector" aria-label="对话详情">
     <header className="inspector-header">
@@ -33,6 +32,7 @@ export function Inspector({pane, onPane, events, metrics, close}: {
       <button className="icon-button" aria-label="关闭详情" title="关闭详情" onClick={close}><X size={17}/></button>
     </header>
     <div className="inspector-body">
+      {pane === 'files' && files}
       {pane === 'review' && <FileReview events={events}/>}
       {pane === 'activity' && <ExecutionActivity events={events}/>}
       {pane === 'usage' && <>
@@ -51,11 +51,7 @@ export function Inspector({pane, onPane, events, metrics, close}: {
                 <dd>{known.length ? known.reduce((sum, count) => sum + count, 0).toLocaleString('zh-CN')
                   + (known.length < usage.length ? '（部分）' : '') : '未报告'}</dd></div>;
             })}
-          <div><dt>估算费用</dt><dd>
-            {fees.size ? [...fees].map(([currency, total]) =>
-              `${total.toLocaleString('zh-CN', {maximumFractionDigits: 8})} ${currency}`).join(' / ')
-              + (usage.some(row => !row.cost) ? '（部分）' : '') : '无法估算'}
-          </dd></div>
+          <div><dt>估算费用</dt><dd>{spend.label}</dd></div>
         </dl>
       </>}
     </div>
@@ -110,7 +106,8 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
       <ThemeSettings/>
       <h3 className="settings-section-title">模型连接</h3>
       <div className="model-list">
-        {models.map(model => <button key={model.name} type="button" className={model.name === config.name ? 'selected' : ''} disabled={busy} onClick={() => select(model)}>{model.name}</button>)}
+        {models.map(model => <button key={model.name} type="button" className={model.name === config.name ? 'selected' : ''} disabled={busy} onClick={() => select(model)}>
+          {model.name}<ModelMetadata model={model}/></button>)}
         <button type="button" onClick={() => select(blankModel)} disabled={busy}><Plus size={14}/> 新建连接</button>
       </div>
       <form onSubmit={submit} className="connection-form">
@@ -130,6 +127,7 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
           <details className="advanced">
             <summary>高级设置</summary>
             <div>
+              <CapabilitySettings model={config} change={fields => setConfig({...config, ...fields})}/>
               <label>上下文长度<input type="number" min="1" step="1" value={config.context_tokens ?? 32768}
                 onChange={event => setConfig({...config, context_tokens: event.target.valueAsNumber})}/></label>
               <label>最大轮次<input type="number" min="1" step="1" value={config.max_rounds ?? 12}

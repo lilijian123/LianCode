@@ -116,6 +116,16 @@ class DesktopWorkspace:
         self.store.save("ui", "current_project", project)
         self.store.save("selected_conversations", project, task)
 
+    def register_branch(self, original, branch):
+        state = self._load()
+        source = self._task(state, self.store.task_details(original))
+        project = source["project"]
+        if project == FREE_PROJECT:
+            state["conversations"].setdefault(self.database, {})[str(branch["id"])] = project
+            self._save(state)
+        self._select(project, branch["id"])
+        return dict(branch, project=project)
+
     def _reassign(self, state, task, project):
         state["conversations"].setdefault(self.database, {})[str(task["id"])] = project
         if project is not None:

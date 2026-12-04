@@ -6,7 +6,8 @@ import {setTimeout} from 'node:timers/promises';
 
 export type Approval = {tool: string; target: string; effect: string; canReuse?: boolean};
 export type SavedTask = {id: number; title: string; project: string};
-export type Turn = {id: number; prompt: string; answer: string};
+export type Turn = {id: number; prompt: string; answer: string; userId?: number; replyId?: number;
+	thinking?: string; thinkingMs?: number; thinkingLive?: boolean; steering?: string[]};
 export type Phase = 'idle' | 'running' | 'approval';
 export type State = {
 	turns: Turn[];
@@ -80,9 +81,11 @@ type RemoteApproval = {approval_id: string; description: string; can_reuse?: boo
 type Snapshot = {
 	active: boolean;
 	approval: RemoteApproval | null;
-	messages: {role: string; content?: string}[];
+	messages: {role: string; content?: string; origin?: string; thinking?: {text?: string; elapsed_ms?: number}}[];
+	message_ids?: number[];
+	inputs?: {id: string; kind: 'queue' | 'steer'; prompt: string}[];
 };
-export type RemoteState = State & {approvalId?: string; activity?: string[]};
+export type RemoteState = State & {approvalId?: string; activity?: string[]; inputs?: Snapshot['inputs']};
 
 class SessionRequestError extends Error {}
 
@@ -143,6 +146,22 @@ export class LocalSessionClient {
 		await this.request({op: 'approve', approval_id: approvalId, allow, ...(allow && reuse ? {reuse: true} : {})});
 	}
 
+	async instruct(prompt: string, kind: 'queue' | 'steer') {
+		await this.request({op: kind, prompt});
+	}
+
+	async queueNext() {
+		await this.request({op: 'queue_next'});
+	}
+
+	async branch(messageId: number, mode: 'fork' | 'regenerate' | 'edit', prompt?: string) {
+		return this.request<{task: SavedTask; prompt: string | null}>({op: 'branch', message_id: messageId, mode, prompt});
+	}
+
+	async openFile(path: string) {
+		return this.request<{path: string; content: string; truncated: boolean}>({op: 'read_project_file', path});
+	}
+
 	async listTasks() {
 		const {tasks} = await this.request<{tasks: SavedTask[]}>({op: 'list_tasks'}, false);
 		return tasks;
@@ -169,6 +188,10 @@ export class LocalSessionClient {
 		let status = '就绪';
 		let activity: string[] = [];
 		let following = false;
+		let reasoning = '';
+		let reasoningComplete = 0;
+		let reasoningCurrent = 0;
+		let thinkingLive = false;
 		let state: RemoteState = initialState;
 		while (!signal.aborted) {
 			try {
@@ -182,8 +205,20 @@ export class LocalSessionClient {
 							live = detail = '';
 							activity = [];
 							status = '正在响应';
+							reasoning = '';
+							reasoningComplete = reasoningCurrent = 0;
+							thinkingLive = false;
 						} else if (following && kind === 'text') {
 							live += data as string;
+						} else if (kind === 'reasoning_delta') {
+							const value = data as {text: string; elapsed_ms: number};
+							reasoning += value.text;
+							reasoningCurrent = value.elapsed_ms;
+							thinkingLive = true;
+						} else if (kind === 'reasoning_end') {
+							reasoningComplete += (data as {elapsed_ms: number}).elapsed_ms;
+							reasoningCurrent = 0;
+							thinkingLive = false;
 						} else if (following && kind === 'state') {
 							detail = (data as {detail: string}).detail;
 						} else if (following && kind === 'transport_error') {
@@ -202,18 +237,39 @@ export class LocalSessionClient {
 							live = detail = '';
 							activity = [];
 							status = '就绪';
+							reasoning = '';
+							reasoningComplete = reasoningCurrent = 0;
+							thinkingLive = false;
 						}
 					}
 					const turns: Turn[] = [];
-					for (const message of snapshot.messages) {
+					for (const [position, message] of snapshot.messages.entries()) {
 						if (message.role === 'user' && typeof message.content === 'string') {
-							turns.push({id: turns.length, prompt: message.content, answer: ''});
+							if (message.origin === 'internal') continue;
+							if (message.origin === 'steer') {
+								const lastTurn = turns.at(-1);
+								if (lastTurn) (lastTurn.steering ??= []).push(message.content);
+								continue;
+							}
+							turns.push({id: turns.length, prompt: message.content, answer: '',
+								userId: snapshot.message_ids?.[position]});
 						} else if (message.role === 'assistant' && typeof message.content === 'string' && turns.length) {
-							turns[turns.length - 1].answer += message.content;
+							const lastTurn = turns[turns.length - 1];
+							lastTurn.answer += message.content;
+							lastTurn.replyId = snapshot.message_ids?.[position];
+							if (message.thinking?.text) {
+								lastTurn.thinking = (lastTurn.thinking ?? '') + message.thinking.text;
+								lastTurn.thinkingMs = (lastTurn.thinkingMs ?? 0) + (message.thinking.elapsed_ms ?? 0);
+							}
 						}
 					}
 					const last = turns.at(-1);
 					if (last && live && (snapshot.active || live.startsWith(last.answer))) last.answer = live;
+					if (last && reasoning && reasoning.startsWith(last.thinking ?? '')) {
+						last.thinking = reasoning;
+						last.thinkingMs = Math.max(last.thinkingMs ?? 0, reasoningComplete + reasoningCurrent);
+						last.thinkingLive = snapshot.active && thinkingLive;
+					}
 					const [tool = '', target = '', ...effect] = snapshot.approval?.description.split('\n') ?? [];
 					state = {
 						turns, active: snapshot.active ? 0 : null,
@@ -223,6 +279,7 @@ export class LocalSessionClient {
 						} : null,
 						approvalId: snapshot.approval?.approval_id,
 						activity: [...activity],
+						inputs: snapshot.inputs,
 						status: snapshot.approval ? '等待权限确认' : snapshot.active ? '正在响应'
 							: detail ? status + ' · ' + detail : status,
 					};

@@ -35,8 +35,10 @@ def register_memory_tools(registry, store, project, prompt):
         if not duplicates:
             return "当前项目没有可合并的重复记忆"
         preview = "\n".join(f"#{remove} 合并至 #{keep}" for remove, keep in duplicates.items())
-        if registry.approve is None or not await registry.approve(f"合并项目重复记忆\n{project}\n{preview}"):
-            raise ApprovalDenied("用户拒绝了本次操作")
+        description = f"合并项目重复记忆\n{project}\n{preview}"
+        answer = await registry.approve(description) if registry.approve is not None else False
+        if not answer:
+            raise ApprovalDenied(answer=answer)
         for key in duplicates:
             store.delete_memory(str(project), key)
         return f"已合并 {len(duplicates)} 条重复记忆\n{preview}"

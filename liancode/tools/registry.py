@@ -1,6 +1,8 @@
 import asyncio
 import difflib
+import os
 import re
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -18,7 +20,8 @@ from .classifier import classify_action
 from .coding import detect_tests, fetch_url, web_search
 from .git import GIT_TOOLS, inspect_git
 from .permissions import (
-    ApprovalChoice, PermissionDenied, PermissionMode, PermissionPolicy, PermissionRule, ReusableApprovalPrompt,
+    ApprovalChoice, ApprovalFeedback, ApprovalPrompt, PermissionDenied, PermissionMode, PermissionPolicy,
+    PermissionRule, ReusableApprovalPrompt,
     TestApprovalPrompt,
 )
 from .shell import command
@@ -75,6 +78,16 @@ BUILTIN_ACTIONS = {
 ASSIST_EXCLUDED_PATHS = EXCLUDED | {".harness", ".liancode"}
 
 
+def _file_diff(name, old, new, *, create=False):
+    previous = "/dev/null" if create else f"a/{name}"
+    lines = difflib.unified_diff(old[:65536].splitlines(), new[:65536].splitlines(),
+                                 fromfile=previous, tofile=f"b/{name}", lineterm="")
+    result = "\n".join(lines)
+    if max(len(old), len(new), len(result)) > 8000:
+        return result[:8000] + "\n[仅显示预览片段]"
+    return result or ("内容相同" if old == new else "行尾或换行符发生变化")
+
+
 def schema(name, title, fields):
     properties = {key: {"type": "string", "description": label} if isinstance(label, str) else label
                   for key, label in fields.items()}
@@ -107,7 +120,10 @@ class ToolOutcome:
 
 
 class ApprovalDenied(Exception):
-    pass
+    def __init__(self, reason="用户拒绝了本次操作", answer=None):
+        if isinstance(answer, ApprovalFeedback):
+            reason += f"。用户的修改意见：{answer.text}"
+        super().__init__(reason)
 
 
 @dataclass
@@ -203,8 +219,9 @@ class Tools:
                 needs_approval = self.policy.check(name, arguments, entry.approval) and not entry.approval
                 if needs_approval:
                     path = self.path(arguments["path"]) if "path" in arguments else self.project
-                    if self.approve is None or not await self.approve(f"运行工具 {name}\n{path}"):
-                        raise ApprovalDenied("用户拒绝了本次操作")
+                    answer = await self.approve(f"运行工具 {name}\n{path}") if self.approve is not None else False
+                    if not answer:
+                        raise ApprovalDenied(answer=answer)
                 run = partial(entry.execute, arguments)
             else:
                 run = await self._authorize(entry, arguments, actor, info)
@@ -293,18 +310,23 @@ class Tools:
                     permission.update(reason="remembered_test", approval="reused_test")
                 else:
                     permission["reason"] = "prompted" if self.approve is not None else "approval_unavailable"
-                    description = f"运行项目测试\n{path}\n命令：{command_text}"
+                    risk = "测试脚本使用当前账户权限运行，可能执行项目配置中的命令。"
+                    description = f"运行项目测试\n{path}\n命令：{command_text}\n{risk}"
                     if scripts:
                         description += "\n" + scripts
                     save_approval = not ask_each_time and self.store is not None
                     if save_approval:
                         description += ("\n记住后，将用于其他项目中相同的测试脚本和依赖配置。" if scripts
                                         else "\n记住后，将用于当前目录中相同的测试配置。")
-                        description = TestApprovalPrompt(description)
+                    prompt_type = TestApprovalPrompt if save_approval else ApprovalPrompt
+                    description = prompt_type(description, {
+                        "kind": "command", "target": str(path), "command": command_text, "risk": risk,
+                        "detail": scripts,
+                    })
                     answer = await self.approve(description) if self.approve is not None else False
                     if answer is not True and answer is not ApprovalChoice.REUSE:
                         permission["approval"] = "denied"
-                        raise ApprovalDenied("用户拒绝了本次操作")
+                        raise ApprovalDenied(answer=answer)
                     self.policy.refresh()
                     if self.policy.rules.get(name) == "deny":
                         permission.update(decision="blocked", reason="policy_denied")
@@ -348,7 +370,7 @@ class Tools:
                 if scope in self._request_approvals:
                     permission.update(reason="request_approval", approval="reused")
                     return run
-                prompt = ReusableApprovalPrompt(prompt)
+                prompt = ReusableApprovalPrompt(prompt, getattr(prompt, "preview", None))
 
             permission["reason"] = "prompted" if self.approve is not None else "approval_unavailable"
             answer = await self.approve(prompt) if self.approve is not None else False
@@ -368,7 +390,7 @@ class Tools:
                 permission["approval"] = "approved"
             else:
                 permission["approval"] = "denied"
-                raise ApprovalDenied("用户拒绝了本次操作")
+                raise ApprovalDenied(answer=answer)
             return run
         finally:
             self.event("tool_permission", permission)
@@ -377,6 +399,7 @@ class Tools:
         title = BUILTINS[name][0]
         target = str(path)
         original = changed = None
+        metadata = None
         if name == "edit_file":
             original = path.read_bytes()
             text = original.decode("utf-8")
@@ -390,17 +413,27 @@ class Tools:
             line_style = matched if "\n" in matched else text
             replacement = new.replace("\n", "\r\n") if "\r\n" in line_style and "\n" not in line_style.replace("\r\n", "") else new
             changed = text[:match.start()] + replacement + text[match.end():]
-            preview = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="")
-            target += "\n" + "\n".join(preview)[:8000]
+            lines = _file_diff(path.name, old, new)
+            metadata = {"kind": "diff", "target": target, "diff": lines}
+            target += "\n" + lines
         elif name == "run_command":
             if not arguments["command"].strip():
                 raise ValueError("命令不能为空")
-            target += f"\n命令：{arguments['command']}\n子进程使用当前账户权限，可访问项目外资源。"
+            risk = "子进程使用当前账户权限，可访问项目外资源。"
+            metadata = {"kind": "command", "target": target, "command": arguments["command"], "risk": risk}
+            target += f"\n命令：{arguments['command']}\n{risk}"
         elif name == "suggest_memory":
             record = prepare_project_memory(arguments["kind"], arguments["title"], arguments["text"])
             target += f"\n[{record['kind']}] {record['title']}\n{record['body']}"
         elif name == "write_file":
-            target += f"\n写入 {len(arguments['text'])} 字符"
+            with suppress(FileNotFoundError):
+                with path.open("rb") as source:
+                    original = source.read(64 * 1024 + 1)
+                    observed = os.fstat(source.fileno())
+            previous = original[:64 * 1024].decode("utf-8", errors="replace") if original is not None else ""
+            lines = _file_diff(path.name, previous, arguments["text"], create=original is None)
+            metadata = {"kind": "diff", "target": target, "diff": lines}
+            target += f"\n写入 {len(arguments['text'])} 字符\n{lines}"
 
         async def run():
             if self.before_change and name in ("edit_file", "write_file", "run_command"):
@@ -410,6 +443,12 @@ class Tools:
                     raise ValueError("文件在等待审批期间已变更，请重新读取后再编辑")
                 path.write_bytes(changed.encode("utf-8"))
                 return f"已编辑 {path.relative_to(self.project)}"
+            if name == "write_file":
+                present = path.stat() if path.exists() else None
+                if ((original is None and present is not None)
+                        or (original is not None and (present is None or
+                            (observed.st_size, observed.st_mtime_ns) != (present.st_size, present.st_mtime_ns)))):
+                    raise ValueError("文件在等待审批期间已变更，请重新预览")
             if name == "suggest_memory":
                 key = save_project_memory(self.project, record)
                 return f"已保存项目记忆 #{key}"
@@ -418,7 +457,7 @@ class Tools:
                                           output_chunk=lambda text: self.event("tool_output", {"id": reference, "text": text}))
             return await self.execute(name, path, arguments)
 
-        return f"{title}\n{target}", run
+        return ApprovalPrompt(f"{title}\n{target}", metadata), run
 
     async def execute(self, name, path, arguments, *, output_chunk=None):
         if name in GIT_TOOLS:
@@ -467,8 +506,10 @@ class Tools:
         if name in ("web_search", "fetch_url"):
             if self.http_client is None:
                 raise ValueError("当前运行未配置 HTTP 客户端")
-            handler = web_search if name == "web_search" else fetch_url
-            return await handler(self.http_client, **arguments)
+            if name == "web_search":
+                configured = self.store.settings("network").get("searxng_url", "") if self.store else ""
+                return await web_search(self.http_client, **arguments, configured=configured, event=self.event)
+            return await fetch_url(self.http_client, **arguments)
         output, code = await command(path, arguments["command"], self.event, output_chunk)
         return ToolOutcome(output, "completed" if code == 0 else "failed")
 

@@ -4,12 +4,11 @@ import hashlib
 import os
 import shutil
 import stat
-import subprocess
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from .workspace import EXCLUDED, INLINE_DIFF_LIMIT, project_files
+from .workspace import INLINE_DIFF_LIMIT, source_files
 
 
 def _signature(path):
@@ -35,28 +34,7 @@ class RoundCheckpoint:
         excluded = {database.with_name(database.name + suffix)
                     for suffix in ("", "-shm", "-wal", "-journal", ".session.lock")}
         excluded.update((self.bundle.parent, self.project / ".harness"))
-        if not any((parent / ".git").exists() for parent in (self.project, *self.project.parents)):
-            return project_files(self.project, skip=excluded)
-        environment = os.environ.copy()
-        for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
-            environment.pop(key, None)
-        environment["GIT_OPTIONAL_LOCKS"] = "0"
-        try:
-            result = subprocess.run(
-                ["git", "--no-pager", "-c", "core.fsmonitor=false", "ls-files", "-z",
-                 "--cached", "--others", "--exclude-standard", "--", "."],
-                cwd=self.project, stdin=subprocess.DEVNULL, capture_output=True, env=environment, check=False,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        except FileNotFoundError:
-            return project_files(self.project, skip=excluded)
-        if result.returncode:
-            return project_files(self.project, skip=excluded)
-        paths = {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
-        paths.update(self.before or {})
-        return (path for name in sorted(paths) if (path := self.project / name).is_file()
-                and path.resolve() == path and not any(part in EXCLUDED for part in Path(name).parts)
-                and not any(path.is_relative_to(skip) for skip in excluded))
+        return source_files(self.project, skip=excluded, retained=self.before or ())
 
     def capture(self):
         baseline = {}

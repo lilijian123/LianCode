@@ -2,6 +2,7 @@ import asyncio
 import difflib
 import hashlib
 import os
+import subprocess
 from pathlib import Path
 
 EXCLUDED = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"}
@@ -22,6 +23,32 @@ def project_files(project, stop=None, *, skip=()):
             path = folder / name
             if name != ".git" and path not in skip and not path.is_symlink() and path.resolve().is_relative_to(project) and path.is_file():
                 yield path
+
+
+def source_files(project, *, skip=(), retained=()):
+    """List tracked and visible project files, with a local walk outside Git."""
+    if not any((parent / ".git").exists() for parent in (project, *project.parents)):
+        return project_files(project, skip=skip)
+    environment = os.environ.copy()
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        environment.pop(key, None)
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        result = subprocess.run(
+            ["git", "--no-pager", "-c", "core.fsmonitor=false", "ls-files", "-z",
+             "--cached", "--others", "--exclude-standard", "--", "."],
+            cwd=project, stdin=subprocess.DEVNULL, capture_output=True, env=environment, check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except FileNotFoundError:
+        return project_files(project, skip=skip)
+    if result.returncode:
+        return project_files(project, skip=skip)
+    paths = {os.fsdecode(name) for name in result.stdout.split(b"\0") if name}
+    paths.update(retained)
+    return (path for name in sorted(paths) if (path := project / name).is_file()
+            and path.resolve() == path and not any(part in EXCLUDED for part in Path(name).parts)
+            and not any(path.is_relative_to(folder) for folder in skip))
 
 
 def snapshot(project, targets=None):

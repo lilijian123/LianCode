@@ -102,6 +102,7 @@ class SessionContext:
                 for key, message in group:
                     item = dict(compact_tool_context(message, record_limit),
                                 id=key, content=excerpt(message["content"], record_limit))
+                    item.pop("thinking", None)
                     compacted_source.append(item)
                 cost = size(compacted_source)
                 if cost > source_budget:
@@ -136,6 +137,8 @@ class SessionContext:
                     records = [(key, message) for key, message in records if key > self.cutoff]
         if self.user_id <= self.cutoff:
             records.insert(0, (self.user_id, self.user_message))
+        else:
+            records = [(key, self.user_message if key == self.user_id else message) for key, message in records]
         if self.summary:
             available = budget - size(rules) - size(schemas) - size(self.user_message) - 100
             if available > 100:

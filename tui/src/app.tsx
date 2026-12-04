@@ -11,7 +11,12 @@ const commands = [
 	['/rollback', '撤销最后一轮演示对话'],
 	['/exit', '退出'],
 ] as const;
-const remoteCommands = [commands[0], ['/sessions', '切换已保存会话 · Ctrl+T'], commands[3]] as const;
+const remoteCommands = [commands[0], ['/sessions', '切换已保存会话 · Ctrl+T'],
+	['/fork <轮次>', '从助手回复创建分支'], ['/regenerate <轮次>', '在新分支重新生成'],
+	['/edit <轮次> <消息>', '编辑并在新分支发送'], ['/thinking [轮次]', '展开或收起思考过程'],
+	['/steer <指令>', '在工具调用间隙改变方向'], ['/queue-next', '运行下一条待处理指令'],
+	['/open <路径>', '预览工作区文件'], ['/copy <轮次> [代码块]', '通过终端复制代码'],
+	commands[3]] as const;
 const approvalChoices = ['拒绝 [n]', '本次批准 [y]', '本轮同文件同类批准'] as const;
 const graphemes = new Intl.Segmenter(undefined, {granularity: 'grapheme'});
 type ActiveRun = {id: number; controller: AbortController; reply?: (accepted: boolean) => void};
@@ -22,18 +27,27 @@ function clean(text: string) {
 	return stripAnsi(text).replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
 }
 
-export function MessageStream({turns, columns, height, activity = noActivity}: {
-	turns: Turn[]; columns: number; height: number; activity?: string[];
+export function MessageStream({turns, columns, height, activity = noActivity, expandedThinking}: {
+	turns: Turn[]; columns: number; height: number; activity?: string[]; expandedThinking?: number;
 }) {
 	const [scrollEnd, setScrollEnd] = useState<number | null>(null);
 	const lines = useMemo(() => {
 		const rows: {text: string; color?: string; right?: boolean; dim?: boolean}[] = [];
 		const userColumns = Math.max(1, Math.floor(columns * 0.75));
 		for (const turn of turns) {
-			rows.push({text: '你', color: 'cyan', right: true});
+			rows.push({text: turn.userId === undefined ? '你' : `你 · 第 ${turn.id + 1} 轮`, color: 'cyan', right: true});
 			rows.push(...wrapAnsi(turn.prompt, userColumns, {hard: true, trim: false}).split('\n')
 				.map(text => ({text, right: true})));
 			rows.push({text: 'LianCode', color: 'magenta'});
+			for (const instruction of turn.steering ?? []) {
+				rows.push(...wrapAnsi('转向 · ' + instruction, columns, {hard: true}).split('\n').map(text => ({text, dim: true})));
+			}
+			if (turn.thinking) {
+				const summary = turn.thinkingLive ? '思考中' : '思考过程';
+				rows.push({text: `${summary} · ${((turn.thinkingMs ?? 0) / 1000).toFixed(1)} 秒`, dim: true});
+				if (expandedThinking === turn.id) rows.push(...wrapAnsi(turn.thinking, columns, {hard: true})
+					.split('\n').map(text => ({text, dim: true})));
+			}
 			if (turn === turns.at(-1)) for (const detail of activity) {
 				rows.push(...wrapAnsi(detail, columns, {hard: true}).split('\n').map(text => ({text, dim: true})));
 			}
@@ -42,7 +56,7 @@ export function MessageStream({turns, columns, height, activity = noActivity}: {
 			rows.push({text: ''});
 		}
 		return rows;
-	}, [turns, columns, activity]);
+	}, [turns, columns, activity, expandedThinking]);
 	const end = Math.min(lines.length, Math.max(scrollEnd ?? lines.length, height));
 	useInput((_input, key) => {
 		if (key.pageUp && lines.length > height) setScrollEnd(Math.max(height, end - height));
@@ -69,7 +83,7 @@ export function Composer({draft, cursor, columns}: {draft: string; cursor: numbe
 export function StatusBar({status, busy, columns, remote}: {status: string; busy: boolean; columns: number; remote: boolean}) {
 	return <Box flexDirection={columns < 60 ? 'column' : 'row'} justifyContent="space-between" columnGap={1}>
 		<Box flexShrink={1}><Text color={busy ? 'yellow' : 'green'} wrap="hard">Harness · {status}</Text></Box>
-		<Text dimColor wrap="truncate-end">{busy && remote ? 'Esc 中断 · Ctrl+T 会话 · Ctrl+D 脱离'
+		<Text dimColor wrap="truncate-end">{busy && remote ? 'Enter 排队 · /steer 转向 · Esc 中断'
 			: 'Enter 发送 · Ctrl+O 换行 · PgUp/PgDn 翻阅'}</Text>
 	</Box>;
 }
@@ -109,6 +123,10 @@ function SessionView({stream, remote, onTask}: AppProps & {
 	const [help, setHelp] = useState(false);
 	const [tasks, setTasks] = useState<SavedTask[] | null | undefined>(null);
 	const [taskIndex, setTaskIndex] = useState(0);
+	const [expandedThinking, setExpandedThinking] = useState<number>();
+	const [approvalInput, setApprovalInput] = useState<string>();
+	const [file, setFile] = useState<{path: string; content: string; truncated: boolean}>();
+	const [fileStart, setFileStart] = useState(0);
 	const [historyVersion, resetHistory] = useReducer((value: number) => value + 1, 0);
 	const {exit} = useApp();
 	const {stdout} = useStdout();
@@ -120,8 +138,10 @@ function SessionView({stream, remote, onTask}: AppProps & {
 	const approval = approvalId ?? state.approval;
 	const choice = selection && selection.approval === approval ? selection.index : 0;
 	const canReuse = Boolean(remote && state.approval?.canReuse);
+	const editingDuringApproval = Boolean(approvalId && approvalInput === approvalId);
 	const history = useMemo(() => remote ? state.turns.map(turn => ({
 		...turn, prompt: clean(turn.prompt), answer: clean(turn.answer),
+		thinking: turn.thinking ? clean(turn.thinking) : undefined, steering: turn.steering?.map(clean),
 	})) : state.turns, [remote, state.turns]);
 	const activity = useMemo(() => remoteState.activity?.map(clean), [remoteState.activity]);
 
@@ -192,8 +212,47 @@ function SessionView({stream, remote, onTask}: AppProps & {
 		resetHistory();
 		if (remote) {
 			submitting.current = true;
-			await send(() => remote.submit(prompt));
-			submitting.current = false;
+			try {
+				const navigation = /^\/(fork|regenerate|edit)\s+(\d+)(?:\s+([\s\S]+))?$/.exec(prompt);
+				if (navigation) {
+					const mode = navigation[1] as 'fork' | 'regenerate' | 'edit';
+					const turn = state.turns[Number(navigation[2]) - 1];
+					const anchor = mode === 'fork' ? turn?.replyId : turn?.userId;
+					if (anchor === undefined || mode === 'edit' && !navigation[3]?.trim()) {
+						setRemoteState(previous => ({...previous, status: '请选择有效轮次并填写新消息'}));
+						return;
+					}
+					const branch = await send(() => remote.branch(anchor, mode, navigation[3]));
+					if (branch) {
+						const next = remote.forTask(branch.task.id);
+						if (branch.prompt) await send(() => next.submit(branch.prompt!));
+						onTask(next);
+					}
+				} else if (prompt === '/thinking' || prompt.startsWith('/thinking ')) {
+					const requested = prompt === '/thinking' ? state.turns.at(-1)?.id : Number(prompt.slice(10)) - 1;
+					setExpandedThinking(previous => previous === requested ? undefined : requested);
+				} else if (prompt.startsWith('/open ')) {
+					setFileStart(0);
+					setFile(await send(() => remote.openFile(prompt.slice(6).trim())));
+				} else if (prompt.startsWith('/copy ')) {
+					const [round, block = '1'] = prompt.slice(6).trim().split(/\s+/);
+					const answer = state.turns[Number(round) - 1]?.answer ?? '';
+					const blocks = [...answer.matchAll(/^ {0,3}(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n {0,3}\1[ \t]*$/gm)];
+					const code = blocks[Number(block) - 1]?.[2];
+					if (code !== undefined) stdout.write('\x1b]52;c;' + Buffer.from(code).toString('base64') + '\x07');
+					setRemoteState(previous => ({...previous, status: code === undefined ? '找不到对应代码块' : '已向终端发送复制请求'}));
+				} else if (prompt === '/queue-next') {
+					await send(() => remote.queueNext());
+				} else if (prompt.startsWith('/steer ')) {
+					await send(() => remote.instruct(prompt.slice(7).trim(), 'steer'));
+				} else if (state.active !== null) {
+					await send(() => remote.instruct(prompt, 'queue'));
+				} else {
+					await send(() => remote.submit(prompt));
+				}
+			} finally {
+				submitting.current = false;
+			}
 			return;
 		}
 		if (prompt === '/rollback') {dispatch({type: 'rollback'}); return;}
@@ -236,12 +295,18 @@ function SessionView({stream, remote, onTask}: AppProps & {
 		}
 		const run = current.current;
 		if (key.escape) {
-			if (!approval && tasks !== null) setTasks(null);
+			if (file) setFile(undefined);
+			else if (editingDuringApproval) setApprovalInput(undefined);
+			else if (!approval && tasks !== null) setTasks(null);
 			else stop();
 			setHelp(false);
 			return;
 		}
-		if (approval) {
+		if (approvalId && key.ctrl && input === 'e') {
+			setApprovalInput(editingDuringApproval ? undefined : approvalId);
+			return;
+		}
+		if (approval && !editingDuringApproval) {
 			const count = canReuse ? 3 : 2;
 			if (key.tab || key.leftArrow || key.rightArrow || key.upArrow || key.downArrow) {
 				const direction = key.leftArrow || key.upArrow || (key.tab && key.shift) ? -1 : 1;
@@ -261,6 +326,12 @@ function SessionView({stream, remote, onTask}: AppProps & {
 			return;
 		}
 		if (remote && key.ctrl && input === 't') {void openSessions(); return;}
+		if (file) {
+			if (key.pageUp) setFileStart(position => Math.max(0, position - historyRows));
+			if (key.pageDown) setFileStart(position => Math.min(Math.max(0, file.content.split('\n').length - historyRows),
+				position + historyRows));
+			return;
+		}
 		if (remote && tasks !== null) {
 			if (tasks?.length) {
 				if (key.upArrow) setTaskIndex(index => Math.max(0, index - 1));
@@ -273,7 +344,7 @@ function SessionView({stream, remote, onTask}: AppProps & {
 			}
 			return;
 		}
-		if (run || state.active !== null) return;
+		if (!remote && (run || state.active !== null)) return;
 		if ((key.ctrl && input === 'o') || (key.return && key.shift)) insert('\n');
 		else if (key.return) void submit();
 		else if (key.leftArrow || key.rightArrow || key.backspace || key.delete || key.home || key.end) {
@@ -294,7 +365,8 @@ function SessionView({stream, remote, onTask}: AppProps & {
 		} else if (input && !key.ctrl && !key.meta && !key.tab && !key.upArrow && !key.downArrow) insert(clean(input));
 	});
 	usePaste(text => {
-		if (!current.current && state.active === null && tasks === null) insert(clean(text));
+		if (!file && (!approval || editingDuringApproval) && !current.current
+			&& (remote || state.active === null) && tasks === null) insert(clean(text));
 	});
 
 	const available = remote ? remoteCommands : commands;
@@ -322,13 +394,22 @@ function SessionView({stream, remote, onTask}: AppProps & {
 						})}
 				<Text dimColor wrap="truncate-end">↑/↓ 选择 · Enter 切换 · Esc 返回</Text>
 			</Box>
-		) : <>
+		) : file ? <Box flexDirection="column" borderStyle="round" paddingX={1}>
+			<Text bold>{clean(file.path)} · PgUp/PgDn 翻页 · Esc 返回</Text>
+			<Text>{clean(file.content).split('\n').slice(fileStart, fileStart + historyRows).join('\n')}</Text>
+			{file.truncated && <Text dimColor>仅显示文件开头 60,000 个字符</Text>}
+		</Box> : <>
 			<MessageStream key={historyVersion} turns={history} columns={Math.max(1, size.width - 2)}
-				height={historyRows} activity={activity}/>
+				height={historyRows} activity={activity} expandedThinking={expandedThinking}/>
 			{matching.map(([name, detail]) => <Text key={name} dimColor>{name} · {detail}</Text>)}
-			{state.approval ? <ApprovalPanel request={{tool: clean(state.approval.tool), target: clean(state.approval.target),
-				effect: clean(state.approval.effect), canReuse}} selected={choice}/>
-				: state.phase === 'idle' ? <Composer draft={draft.text} cursor={draft.cursor} columns={columns}/> : null}
+			{remoteState.inputs?.length ? <Text dimColor wrap="truncate-end">
+				{remoteState.inputs.map(item => `${item.kind === 'steer' ? '待转向' : '下一轮'} · ${clean(item.prompt)}`).join(' ｜ ')}
+			</Text> : null}
+			{state.approval && <ApprovalPanel request={{tool: clean(state.approval.tool), target: clean(state.approval.target),
+				effect: clean(state.approval.effect), canReuse}} selected={choice}/>}
+			{approvalId && <Text dimColor>Ctrl+E {editingDuringApproval ? '返回审批按键' : '输入补充说明'}</Text>}
+			{(state.phase === 'idle' || (remote && (!approval || editingDuringApproval))) &&
+				<Composer draft={draft.text} cursor={draft.cursor} columns={columns}/>}
 		</>}
 		<StatusBar status={clean(state.status)} busy={state.phase !== 'idle'}
 			columns={Math.max(1, size.width - 2)} remote={Boolean(remote)}/>

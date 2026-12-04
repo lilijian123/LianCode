@@ -66,15 +66,25 @@ impl Sidecar {
         } else {
             ".venv/bin/python"
         });
-        let python = env::var_os("LIANCODE_PYTHON").unwrap_or_else(|| {
-            if venv.is_file() {
+        let embedded = app.path().resource_dir().map_err(|error| error.to_string())?.join(if cfg!(windows) {
+            "python/python.exe"
+        } else {
+            "python/bin/python3.13"
+        });
+        let (python, portable) = if let Some(python) = env::var_os("LIANCODE_PYTHON") {
+            (python, false)
+        } else if embedded.is_file() {
+            (embedded.into_os_string(), true)
+        } else {
+            let python = if venv.is_file() {
                 venv.into_os_string()
             } else if cfg!(windows) {
                 "python.exe".into()
             } else {
                 "python3".into()
-            }
-        });
+            };
+            (python, false)
+        };
         let database = match env::var_os("LIANCODE_DATABASE") {
             Some(path) => std::path::absolute(path).map_err(|error| error.to_string())?,
             None => {
@@ -90,6 +100,9 @@ impl Sidecar {
         let token: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
 
         let mut command = Command::new(python);
+        if portable {
+            command.arg("-I").arg("-B");
+        }
         command
             .args(["-m", "liancode.agent.sidecar", "--desktop-bridge", "--store"])
             .arg(database)
@@ -97,7 +110,7 @@ impl Sidecar {
             .env("LIANCODE_SESSION_TOKEN", &token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        if source.join("liancode").is_dir() {
+        if !portable && source.join("liancode").is_dir() {
             command.current_dir(source);
         }
         #[cfg(windows)]
@@ -267,7 +280,10 @@ impl Sidecar {
             | "automation" | "automation_action" | "provider_list" | "provider_save"
             | "provider_discover" | "provider_activate" | "provider_test" | "create_project"
             | "update_project" | "delete_project" | "move_task" | "delete_task"
-            | "rollback_preview" | "rollback_apply" => {}
+            | "rollback_preview" | "rollback_apply" | "context_search" | "branch"
+            | "queue" | "steer" | "queue_next" | "read_project_file" => {}
+            "search_get" | "search_save" | "search_test" | "budget_get" | "budget_save" => {}
+            "project_files" | "project_file" | "project_file_open" => {}
             "add_project" => {
                 let picked = self.picked_projects.lock().expect("project picker lock poisoned");
                 if !picked
@@ -283,7 +299,7 @@ impl Sidecar {
         let result = (|| -> std::io::Result<Value> {
             let mut reader = Self::connect(self.address()?, &self.token, IO_TIMEOUT)?;
             if matches!(operation, "test_model" | "test_mcp" | "provider_test" | "provider_discover"
-                | "rollback_preview" | "rollback_apply") {
+                | "rollback_preview" | "rollback_apply" | "search_test" | "project_files" | "project_file") {
                 reader.get_ref().set_read_timeout(Some(Duration::from_secs(120)))?;
             }
             Self::exchange(&mut reader, &request)

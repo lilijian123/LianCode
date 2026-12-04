@@ -10,11 +10,13 @@ from pathlib import Path
 
 import keyring
 
-from .desktop_bridge import DesktopSessionServer, desktop_direct, desktop_model, desktop_permission_mode
+from .desktop_bridge import DesktopSessionServer, desktop_attachments, desktop_direct, desktop_model, desktop_permission_mode
+from .desktop_workspace import DesktopWorkspace
 from .model import KEYRING_SERVICE, ModelConnection
 from .providers import Providers, open_http_client
 from .recovery import interrupt_for_recovery, recover_desktop_work
 from .runtime import Agent
+from ..memory.attachments import resolve_attachments
 from .transport import LocalSessionServer, SessionWriterActive, exclusive_session_writer
 from ..storage import Store
 
@@ -47,8 +49,8 @@ async def _serve(store, token, port, model, desktop=False):
                 selected = selected or providers.current_model()
                 saved = models.get(selected) or models.get(store.settings("ui").get("connection"))
             else:
-                selected = model
-                saved = store.settings("models").get(model) if model else store.task_connection(task)
+                selected = model or store.settings("conversation_models").get(str(task))
+                saved = store.settings("models").get(selected) or store.task_connection(task)
             try:
                 provider_runtime = providers.runtime(selected or (saved or {}).get("name"))
                 if provider_runtime:
@@ -68,12 +70,25 @@ async def _serve(store, token, port, model, desktop=False):
                     emit(kind, value)
 
             async def run(runner):
-                workspace_context = bridge.workspace.context(project, task) if bridge else {}
+                workspace_context = workspace.context(project, task)
+                references = desktop_attachments.get()
+                if workspace_context.get("free_conversation") and any(
+                    item["kind"] in ("file", "directory", "diff") for item in references
+                ):
+                    emit("transport_error", "自由对话可使用拖入的附件和本对话的终端输出。项目引用需要先选择项目。")
+                    return "失败"
+                if any(item["kind"] == "image" for item in references) and not config.vision:
+                    emit("transport_error", "当前模型未启用视觉，不支持图片")
+                    return "失败"
+                referenced_text, images = await resolve_attachments(store, task, Path(project).resolve(), references,
+                                                                     config.context_tokens) if references else ("", ())
                 return await runner.run(task, project, config, secret, prompt, relay, approve=approve,
                                         direct=desktop_direct.get() if desktop else None,
                                         permission_mode=desktop_permission_mode.get(),
                                         coordinator=True, cooperating_writer=cooperating_writer,
                                         code_checkpoint=desktop,
+                                        steer=service.steering(task),
+                                        referenced_text=referenced_text, images=images,
                                         execution_has_ended=execution_has_ended if cooperating_writer else None,
                                         **workspace_context)
 
@@ -84,7 +99,12 @@ async def _serve(store, token, port, model, desktop=False):
                 return await run(Agent(store, primary, fallback=backup))
 
         bridge = DesktopSessionServer(store, token, dispatch, client) if desktop else None
-        server = await (bridge or LocalSessionServer(store, token, dispatch)).start(port)
+        service = bridge or LocalSessionServer(store, token, dispatch)
+        workspace = bridge.workspace if bridge else DesktopWorkspace(store, service._runs)
+        service.on_branch = workspace.register_branch
+        for task in store.settings("session_inputs"):
+            service._finish_inputs(int(task), "已中断")
+        server = await service.start(port)
         async with server:
             host, bound_port = server.sockets[0].getsockname()
             print(json.dumps({"host": host, "port": bound_port}), flush=True)

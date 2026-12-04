@@ -1,5 +1,6 @@
 export type ProviderModel = {id: string; context_tokens: number | null; max_output_tokens: number | null;
-  input_price?: string; output_price?: string; currency?: string; units?: number; retries?: number; fallback?: string};
+  input_price?: string; output_price?: string; currency?: string; units?: number; retries?: number; fallback?: string;
+  tool_calling?: boolean | null; vision?: boolean | null; reasoning?: boolean | null};
 export type Provider = {
   id: string; name: string; preset: string; endpoint: string; protocol: 'openai' | 'anthropic';
   network_mode: 'direct' | 'system' | 'custom'; proxy_url: string; models: ProviderModel[]; has_secret?: boolean;
@@ -18,6 +19,7 @@ export function mergeModels(current: ProviderModel[], additions: ProviderModel[]
   for (const model of current) {
     const discovered = catalog.get(model.id);
     catalog.set(model.id, {
+      ...discovered,
       ...model,
       context_tokens: model.context_tokens ?? discovered?.context_tokens ?? null,
       max_output_tokens: model.max_output_tokens ?? discovered?.max_output_tokens ?? null,

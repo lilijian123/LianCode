@@ -2,6 +2,28 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildConversation, commandHints, mergeSessionFrame } from '../src/session.ts';
 
+test('associates saved thinking and a live continuation with one turn and keeps branch anchors', () => {
+  const messages = [
+    {role: 'user', content: '检查项目'},
+    {role: 'assistant', content: '', thinking: {text: '已找到', elapsed_ms: 100}},
+    {role: 'user', content: '只检查', origin: 'steer'},
+  ];
+  const events = [
+    {seq: 1, kind: 'run_started', data: {run: 2}},
+    {seq: 2, kind: 'run_user_message', data: {run: 2, message: 5}},
+    {seq: 3, kind: 'reasoning_delta', data: {text: '已找到', elapsed_ms: 100}},
+    {seq: 4, kind: 'reasoning_end', data: {elapsed_ms: 100}},
+    {seq: 5, kind: 'reasoning_delta', data: {text: '继续核对', elapsed_ms: 250}},
+  ];
+  const [turn] = buildConversation(messages, events, true, [5, 6, 7]);
+  assert.equal(turn.userId, 5);
+  assert.equal(turn.replyId, 6);
+  assert.deepEqual(turn.steering, ['只检查']);
+  assert.equal(turn.thinking, '已找到继续核对');
+  assert.equal(turn.thinkingMs, 350);
+  assert.equal(turn.thinkingLive, true);
+});
+
 test('binds a checkpoint to its user message even after internal steering messages', () => {
   const messages = [
     {role: 'user', content: '第一轮'},

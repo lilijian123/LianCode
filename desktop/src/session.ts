@@ -14,6 +14,9 @@ export type Model = {
   max_rounds?: number;
   retries?: number;
   fallback?: string;
+  tool_calling?: boolean | null;
+  vision?: boolean | null;
+  reasoning?: boolean | null;
 };
 export type Workspace = {
   projects: string[];
@@ -23,11 +26,17 @@ export type Workspace = {
   current_project: string | null;
   selected_conversations: Record<string, number | null>;
   current_model: string | null;
+  has_usable_model?: boolean;
   conversation_models?: Record<string, string>;
 };
-export type Approval = {approval_id: string; description: string; can_reuse?: boolean; reuse_label?: string};
-type Message = {role: string; content?: string | null};
-export type Snapshot = {task: Task; active: boolean; event_seq: number; messages: Message[]; message_ids?: number[]; approval: Approval | null};
+export type Approval = {approval_id: string; description: string; can_reuse?: boolean; reuse_label?: string;
+  preview?: {kind: 'diff'; target: string; diff: string}
+    | {kind: 'command'; target: string; command: string; risk: string; detail?: string}};
+type Message = {role: string; content?: string | null; origin?: string; thinking?: {text?: string; elapsed_ms?: number}};
+export type SessionInput = {id: string; kind: 'queue' | 'steer'; prompt: string};
+export type TaskBudget = {cost: string; currency: string; rounds: number};
+export type Snapshot = {task: Task; active: boolean; event_seq: number; messages: Message[]; message_ids?: number[];
+  inputs?: SessionInput[]; budget?: TaskBudget; approval: Approval | null};
 export type SessionEvent = {seq: number; kind: string; data: unknown; run?: number | null};
 export type SessionView = {snapshot: Snapshot; events: SessionEvent[]};
 export type SessionFrame = SessionView & {ok: true; from_seq: number};
@@ -60,7 +69,8 @@ export function commandHints(extensions: CommandExtensions, query: string) {
 }
 type Tool = {id: string | number; name: string; status: string; source?: string; output?: string; duration?: number};
 type Turn = {prompt: string; answer: string; tools: Tool[]; live: string; direct?: boolean; model?: string;
-  checkpoint?: number; fallback?: boolean};
+  checkpoint?: number; fallback?: boolean; userId?: number; replyId?: number; steering?: string[];
+  thinking?: string; thinkingMs?: number; thinkingLive?: boolean};
 export type RollbackFile = {path: string; change: '新增' | '修改' | '删除'; conflict: boolean};
 
 export function buildConversation(messages: Message[], events: SessionEvent[], active: boolean, messageIds: number[] = []) {
@@ -68,11 +78,24 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
   const userTurns = new Map<number, number>();
   for (const [position, message] of messages.entries()) {
     if (message.role === 'user' && typeof message.content === 'string') {
+      if (message.origin === 'internal') continue;
+      if (message.origin === 'steer') {
+        const turn = turns.at(-1);
+        if (turn) (turn.steering ??= []).push(message.content);
+        continue;
+      }
       if (messageIds[position] !== undefined) userTurns.set(messageIds[position], turns.length);
-      turns.push({prompt: message.content, answer: '', tools: [], live: ''});
+      turns.push({prompt: message.content, answer: '', tools: [], live: '', userId: messageIds[position]});
     } else if (message.role === 'assistant' && typeof message.content === 'string') {
       const turn = turns.at(-1);
-      if (turn) turn.answer += message.content;
+      if (turn) {
+        turn.answer += message.content;
+        turn.replyId = messageIds[position];
+        if (message.thinking?.text) {
+          turn.thinking = (turn.thinking ?? '') + message.thinking.text;
+          turn.thinkingMs = (turn.thinkingMs ?? 0) + (message.thinking.elapsed_ms ?? 0);
+        }
+      }
     }
   }
 
@@ -81,6 +104,7 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
   const calls = new Map<string | number, Tool>();
   const runTurns = new Map<number, number>();
   const rolledBack = new Set<number>();
+  const reasoning = new Map<Turn, {text: string; complete: number; current: number; running: boolean}>();
   for (const event of events) {
     if (event.kind === 'run_user_message') {
       const reference = event.data as {run: number; message: number};
@@ -117,6 +141,19 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
     } else if (kind === 'round_checkpoint') {
       const run = (data as {run: number}).run;
       if (!rolledBack.has(run)) turn.checkpoint = run;
+    } else if (kind === 'reasoning_delta' || kind === 'reasoning_end') {
+      const report = data as {text?: string; elapsed_ms: number};
+      const view = reasoning.get(turn) ?? {text: '', complete: 0, current: 0, running: false};
+      if (kind === 'reasoning_delta') {
+        view.text += report.text ?? '';
+        view.current = report.elapsed_ms;
+        view.running = true;
+      } else {
+        view.complete += report.elapsed_ms;
+        view.current = 0;
+        view.running = false;
+      }
+      reasoning.set(turn, view);
     } else if (kind === 'text' && !turn.direct) {
       turn.live += data as string;
     } else if (kind === 'tool_started' || kind === 'tool_finished') {
@@ -135,5 +172,12 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
   }
   const last = turns.at(-1);
   if (active && last?.live && last.live.startsWith(last.answer)) last.answer = last.live;
+  for (const [turn, view] of reasoning) {
+    if (view.text.startsWith(turn.thinking ?? '')) {
+      turn.thinking = view.text;
+      turn.thinkingMs = Math.max(turn.thinkingMs ?? 0, view.complete + view.current);
+    }
+    turn.thinkingLive = turn === last && active && view.running;
+  }
   return turns;
 }

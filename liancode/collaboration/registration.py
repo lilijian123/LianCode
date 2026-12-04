@@ -2,7 +2,7 @@ import inspect
 import json
 
 from ..tools import ApprovalDenied, schema
-from ..tools.permissions import PermissionDenied
+from ..tools.permissions import ApprovalPrompt, PermissionDenied
 from .background import BackgroundJobs
 from .schedule import CronScheduler
 from .teams import Teams
@@ -18,6 +18,12 @@ class Collaboration:
         self.planning = planning
 
     def register(self, registry, approve, run_command=None, run_scheduled=None, run_team=None, *, poll_team=None):
+        async def require_approval(description, reason):
+            answer = await approve(description) if approve is not None else False
+            if not answer:
+                raise ApprovalDenied(reason, answer)
+            return answer
+
         def definition(name, label, fields, handler, requires_approval=False):
             async def invoke(arguments):
                 result = handler(**arguments)
@@ -34,61 +40,51 @@ class Collaboration:
             target = registry.path(path)
             if not command.strip():
                 raise ValueError("后台命令不能为空")
-            if approve is None or not await approve(f"启动后台命令\n工作目录：{target}\n命令：{command}"):
-                raise ApprovalDenied("后台命令未获批准")
+            risk = "子进程使用当前账户权限，可访问项目外资源。"
+            await require_approval(ApprovalPrompt(f"启动后台命令\n{target}\n命令：{command}\n{risk}",
+                {"kind": "command", "target": str(target), "command": command, "risk": risk}), "后台命令未获批准")
             return self.jobs.start(label, lambda: run_command(command, str(target)))
 
         async def schedule(label, expression, payload, one_shot, durable):
-            if approve is None or not await approve(f"新建计划 {label}\nCron：{expression}\n任务：{payload}"):
-                raise ApprovalDenied("计划未获批准")
+            await require_approval(f"新建计划 {label}\nCron：{expression}\n任务：{payload}", "计划未获批准")
             return self.cron.add(label, expression, payload, one_shot, durable)
 
         async def check_schedule():
             return await self.cron.tick(run_scheduled)
 
         async def spawn(name, role, require_plan):
-            if approve is None or not await approve(f"创建队友 {name}\n角色：{role}\n要求计划审批：{require_plan}"):
-                raise ApprovalDenied("队友未获批准")
+            await require_approval(f"创建队友 {name}\n角色：{role}\n要求计划审批：{require_plan}", "队友未获批准")
             return self.team.spawn(name, role, require_plan)
 
         async def assign(name):
             member = next((item for item in self.team.list() if item["name"] == name), None)
             if member and member["status"] == "interrupted":
-                if approve is None or not await approve(
+                await require_approval(
                     f"恢复中断的队友 · {name}\n任务 · {member['task'] or '信箱处理'}\n"
-                    "请先核对之前已落盘的文件和结果。"
-                ):
-                    raise ApprovalDenied("队友恢复未获批准")
+                    "请先核对之前已落盘的文件和结果。", "队友恢复未获批准")
             return await self.team.run_idle(name, self.planning.list(), run_team)
 
         async def respond_to_plan(key, accept, reason):
             request = next((item for item in self.team.pending_requests() if item["id"] == key), None)
             if request is None:
                 raise ValueError("找不到待审批的计划")
-            if accept and (approve is None or not await approve(
-                f"批准队友计划 · {request['sender']}\n{request['text']}"
-            )):
-                raise ApprovalDenied("队友计划未获批准")
+            if accept:
+                await require_approval(f"批准队友计划 · {request['sender']}\n{request['text']}", "队友计划未获批准")
             return self.team.respond("lead", key, accept, reason)
 
         async def bind(task_id):
             task = self.planning.get(task_id)
             if task["status"] != "pending" or task.get("owner"):
                 raise ValueError("工作树只能绑定到待领取且没有负责人的任务")
-            if approve is None:
-                raise ApprovalDenied("工作树未获批准")
-            result = await self.worktrees.create(task_id, approve)
-            if result is None:
-                raise ApprovalDenied("工作树未获批准")
-            return result
+            return await self.worktrees.create(task_id, lambda description:
+                                               require_approval(description, "工作树未获批准"))
 
         async def remove(task_id):
-            if approve is None:
+            removed = await self.worktrees.remove(task_id, lambda description:
+                                                  require_approval(description, "工作树清理未获批准"))
+            if not removed:
                 raise ApprovalDenied("工作树清理未获批准")
-            result = await self.worktrees.remove(task_id, approve)
-            if not result:
-                raise ApprovalDenied("工作树清理未获批准")
-            return result
+            return removed
 
         fields_id = {"key": "记录 ID"}
         if run_command is not None:

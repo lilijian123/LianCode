@@ -62,6 +62,27 @@ class CodingToolsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(denied.status, "denied")
         self.approve.assert_not_awaited()
 
+    async def test_search_returns_actionable_diagnosis_and_uses_desktop_override(self):
+        seen = []
+
+        def serve(request):
+            seen.append(str(request.url))
+            return httpx.Response(403)
+
+        with patch("liancode.tools.coding.getenv", return_value=""):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+                tools = self.tools(http_client=client)
+                absent = await tools.invoke("web_search", {"query": "topic"})
+                self.assertIn("设置 → 联网搜索", absent)
+                self.assertIn("fetch_url", absent)
+                self.assertEqual(seen, [])
+                self.store.save("network", "searxng_url", "https://configured.example")
+                unreachable = await tools.invoke("web_search", {"query": "topic"})
+                self.assertIn("HTTP 403", unreachable)
+                self.assertIn("JSON", unreachable)
+                self.assertEqual(len(seen), 1)
+                self.assertTrue(any(kind == "search_diagnostic" for kind, _ in self.events))
+
     async def test_todo_write_uses_write_permission(self):
         task = self.store.new_task(str(self.project), "planning")
         planning = Planning(self.store, self.project, task)

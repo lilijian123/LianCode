@@ -1,9 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {conversationMetrics, conversationModel} from '../src/conversation-metrics.ts';
+import {conversationMetrics, conversationModel, sessionSpend, spendingAlerts} from '../src/conversation-metrics.ts';
 import {buildConversation} from '../src/session.ts';
 
 const models = [{name: 'a', model: 'model-a', context_tokens: 1000}, {name: 'b', model: 'model-b', context_tokens: 2000}];
+
+test('accumulates cost by currency, marks missing pricing, and fires the configured reminders', () => {
+  const usage = [
+    {kind: 'usage', data: {currency: 'USD', cost: '0.1'}},
+    {kind: 'usage', data: {currency: 'USD', cost: '0.2'}},
+    {kind: 'usage', data: {currency: 'CNY', cost: '3.50'}},
+    {kind: 'usage', data: {prompt_tokens: 10}},
+    {kind: 'context_window', data: {estimated: true}},
+    {kind: 'context_window', data: {estimated: false}},
+  ];
+  const spend = sessionSpend(usage);
+  assert.equal(spend.label, '0.3 USD / 3.5 CNY（部分）');
+  assert.equal(spend.rounds, 1);
+  assert.equal(spendingAlerts(spend, {currency: 'USD', cost: '0.3', rounds: 1}).length, 2);
+  assert.equal(spendingAlerts(spend, {currency: 'EUR', cost: '0.1', rounds: 2}).length, 0);
+});
 const events = [
   {seq: 1, run: 1, kind: 'run_started', data: {connection: 'a', model: 'model-a'}},
   {seq: 2, run: 1, kind: 'context_window', data: {input_tokens: 600, limit: 1000, cached_tokens: 300, estimated: false}},

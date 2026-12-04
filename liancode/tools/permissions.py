@@ -27,7 +27,14 @@ class PermissionDenied(Exception):
     pass
 
 
-class ReusableApprovalPrompt(str):
+class ApprovalPrompt(str):
+    def __new__(cls, text, preview=None):
+        result = super().__new__(cls, text)
+        result.preview = preview
+        return result
+
+
+class ReusableApprovalPrompt(ApprovalPrompt):
     """A string prompt that also allows an explicit request-scoped approval."""
 
 
@@ -37,6 +44,14 @@ class TestApprovalPrompt(ReusableApprovalPrompt):
 
 class ApprovalChoice(Enum):
     REUSE = "reuse"
+
+
+@dataclass(frozen=True)
+class ApprovalFeedback:
+    text: str
+
+    def __bool__(self):
+        return False
 
 
 @dataclass(frozen=True)

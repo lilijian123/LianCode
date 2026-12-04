@@ -20,14 +20,50 @@ def http_url(value):
     return url
 
 
-async def web_search(client, query, limit):
-    endpoint = getenv("LIANCODE_SEARXNG_URL", "").rstrip("/")
+def search_location(configured=""):
+    return configured or getenv("LIANCODE_SEARXNG_URL", "").strip()
+
+
+async def search_results(client, endpoint, query, limit):
+    endpoint = endpoint.rstrip("/")
     if not endpoint:
-        raise ValueError("请配置 LIANCODE_SEARXNG_URL，并在 SearXNG 启用 JSON 输出")
-    response = await client.get(http_url(endpoint if endpoint.endswith("/search") else endpoint + "/search"),
-                                params={"q": query, "format": "json"})
-    response.raise_for_status()
-    results = response.json()["results"][:limit]
+        return [], "尚未配置 SearXNG"
+    try:
+        url = http_url(endpoint)
+        if url.query or url.fragment:
+            raise ValueError
+    except (ValueError, httpx.InvalidURL):
+        return [], "SearXNG 地址无效，请填写不含凭据和查询参数的 HTTP(S) 地址"
+    if not url.path.endswith("/search"):
+        url = url.copy_with(path=url.path.rstrip("/") + "/search")
+    try:
+        response = await client.get(url, params={"q": query, "format": "json"}, timeout=8)
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        status = error.response.status_code
+        return [], f"SearXNG 返回 HTTP {status}。请检查地址、访问权限和 JSON 输出设置"
+    except httpx.TimeoutException:
+        return [], "连接 SearXNG 超时，请检查服务、网络或代理"
+    except httpx.RequestError:
+        return [], "无法连接 SearXNG，请检查地址、证书或代理"
+    try:
+        rows = response.json()["results"]
+        if not isinstance(rows, list):
+            raise ValueError
+        results = [row for row in rows if isinstance(row, dict) and isinstance(row.get("title"), str)
+                   and isinstance(row.get("url"), str)][:limit]
+    except (ValueError, TypeError, KeyError):
+        return [], "SearXNG 未返回有效的 JSON 结果，请在服务端启用 JSON 输出"
+    return results, None
+
+
+async def web_search(client, query, limit, *, configured="", event=None):
+    results, error = await search_results(client, search_location(configured), query, limit)
+    if error:
+        message = f"{error}。打开「设置 → 联网搜索」配置并测试。已有网页地址时，可用 fetch_url 读取。"
+        if event:
+            event("search_diagnostic", {"message": message})
+        return message
     return "\n\n".join(f"{row['title']}\n{row['url']}\n{row.get('content', '')}" for row in results) or "无搜索结果"
 
 

@@ -5,11 +5,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from random import uniform
-from time import time
+from time import monotonic, time
 
 import httpx
 
 KEYRING_SERVICE = "LianCode/model"
+MODEL_CAPABILITIES = ("tool_calling", "vision", "reasoning")
 
 
 class ModelContextOverflow(ValueError):
@@ -36,6 +37,9 @@ class ModelConnection:
     max_rounds: int = 12
     retries: int = 1
     fallback: str = ""
+    tool_calling: bool | None = None
+    vision: bool | None = None
+    reasoning: bool | None = None
 
     @property
     def url(self):
@@ -49,19 +53,31 @@ def anthropic_headers(secret):
     return {"x-api-key": secret, "anthropic-version": "2023-06-01"}
 
 
-def _anthropic_payload(payload, messages, schemas):
+def _anthropic_payload(payload, messages, schemas, connection):
     history = []
     system = []
     for message in messages:
         role = message["role"]
         content = message.get("content")
+        thinking = message.get("thinking", {})
         if role in ("system", "developer"):
             if content:
                 system.append(content)
             continue
-        if role == "tool":
+        if role == "assistant" and message.get("tool_calls") and thinking.get("connection") == connection and thinking.get("blocks"):
+            blocks = thinking["blocks"]
+        elif role == "tool":
             role = "user"
             blocks = [{"type": "tool_result", "tool_use_id": message["tool_call_id"], "content": content}]
+        elif isinstance(content, list):
+            blocks = []
+            for block in content:
+                if block["type"] == "text":
+                    blocks.append(block)
+                else:
+                    header, data = block["image_url"]["url"].split(",", 1)
+                    blocks.append({"type": "image", "source": {"type": "base64",
+                                   "media_type": header.removeprefix("data:").removesuffix(";base64"), "data": data}})
         else:
             blocks = [{"type": "text", "text": content}] if content else []
             for call in message.get("tool_calls", []):
@@ -204,18 +220,47 @@ async def test_connection(client, config, secret):
 
 
 async def stream(client, config, secret, messages, schemas, emit):
-    payload = {"model": config.model, "messages": messages, "stream": True,
+    wire_messages = []
+    for message in messages:
+        wire = {key: value for key, value in message.items() if key not in ("thinking", "origin")}
+        thinking = message.get("thinking", {})
+        if schemas and thinking.get("connection") == config.name and thinking.get("reasoning_content"):
+            wire["reasoning_content"] = thinking["text"]
+        wire_messages.append(wire)
+    payload = {"model": config.model, "messages": wire_messages, "stream": True,
                "stream_options": {"include_usage": True}}
     if schemas:
         payload["tools"] = schemas
     headers = {"Authorization": f"Bearer {secret}"} if secret else {}
     anthropic = config.protocol == "Anthropic Messages"
     if anthropic:
-        _anthropic_payload(payload, messages, schemas)
+        _anthropic_payload(payload, messages, schemas, config.name)
         headers = anthropic_headers(secret)
     usage = {}
     parts = []
     calls = {}
+    thoughts = []
+    anthropic_blocks = {}
+    explicit_reasoning = False
+    thinking_elapsed = 0
+    thinking_closed = False
+    started = monotonic()
+
+    def note(text):
+        nonlocal thinking_elapsed, thinking_closed
+        if text:
+            thoughts.append(text)
+            thinking_elapsed = round((monotonic() - started) * 1000)
+            thinking_closed = False
+            emit("reasoning_delta", {"text": text, "elapsed_ms": thinking_elapsed})
+
+    def close_thinking():
+        nonlocal thinking_closed, thinking_elapsed
+        if thoughts and not thinking_closed:
+            thinking_closed = True
+            thinking_elapsed = round((monotonic() - started) * 1000)
+            emit("reasoning_end", {"elapsed_ms": thinking_elapsed})
+
     terminal = False
     async with client.stream("POST", config.url, headers=headers, json=payload) as response:
         if response.status_code in (400, 413, 422):
@@ -235,13 +280,28 @@ async def stream(client, config, secret, messages, schemas, emit):
                     break
                 record = json.loads(raw)
                 if record.get("error"):
-                    raise IncompleteModelStream(bool(parts or calls))
+                    raise IncompleteModelStream(bool(parts or calls or thoughts))
                 if anthropic:
                     if record.get("type") == "message_stop":
                         terminal = True
                         break
                     if (record.get("delta") or {}).get("stop_reason") == "max_tokens":
-                        raise IncompleteModelStream(bool(parts or calls))
+                        raise IncompleteModelStream(bool(parts or calls or thoughts))
+                    if record.get("type") == "content_block_start":
+                        block = dict(record["content_block"])
+                        anthropic_blocks[record["index"]] = block
+                        if block["type"] == "thinking":
+                            note(block.get("thinking", ""))
+                    elif record.get("type") == "content_block_delta":
+                        change = record["delta"]
+                        block = anthropic_blocks.get(record["index"])
+                        key = {"thinking_delta": "thinking", "signature_delta": "signature",
+                               "text_delta": "text"}.get(change["type"])
+                        if key and block is not None:
+                            fragment = change[key]
+                            block[key] = block.get(key, "") + fragment
+                            if key == "thinking":
+                                note(fragment)
                     delta = _anthropic_delta(record, usage)
                 else:
                     usage = record.get("usage") or usage
@@ -249,8 +309,14 @@ async def stream(client, config, secret, messages, schemas, emit):
                         continue
                     choice = record["choices"][0]
                     delta = choice.get("delta") or {}
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+                    if isinstance(reasoning, str):
+                        explicit_reasoning |= bool(delta.get("reasoning_content"))
+                        note(reasoning)
                     finish = choice.get("finish_reason")
                     terminal = terminal or finish in ("stop", "tool_calls", "function_call")
+                if delta.get("content") or delta.get("tool_calls"):
+                    close_thinking()
                 if content := delta.get("content"):
                     parts.append(content)
                     emit("text", content)
@@ -261,20 +327,22 @@ async def stream(client, config, secret, messages, schemas, emit):
                     for field in ("name", "arguments"):
                         call["function"][field] += chunk.get("function", {}).get(field) or ""
                 if not anthropic and finish == "length":
-                    raise IncompleteModelStream(bool(parts or calls))
+                    raise IncompleteModelStream(bool(parts or calls or thoughts))
         except httpx.RequestError as error:
-            if parts or calls:
+            if parts or calls or thoughts:
                 raise IncompleteModelStream(True) from error
             raise
         except IncompleteModelStream:
             raise
         except (ValueError, AttributeError, KeyError, TypeError) as error:
-            raise IncompleteModelStream(bool(parts or calls)) from error
+            raise IncompleteModelStream(bool(parts or calls or thoughts)) from error
+        finally:
+            close_thinking()
     if not terminal:
-        raise IncompleteModelStream(bool(parts or calls))
+        raise IncompleteModelStream(bool(parts or calls or thoughts))
     if any(not call["id"] or not call["function"]["name"] for call in calls.values()):
         raise IncompleteModelStream(True)
-    if not parts and not calls:
+    if not parts and not calls and not thoughts:
         raise ValueError("empty model response")
     message = {"role": "assistant", "content": "".join(parts)}
     if calls:
@@ -282,6 +350,18 @@ async def stream(client, config, secret, messages, schemas, emit):
             for call in calls.values():
                 call["function"]["arguments"] = call["function"]["arguments"] or "{}"
         message["tool_calls"] = [calls[index] for index in sorted(calls)]
+    if thoughts:
+        message["thinking"] = {"text": "".join(thoughts), "elapsed_ms": thinking_elapsed,
+                               "connection": config.name, "reasoning_content": explicit_reasoning}
+    if anthropic and any(block["type"] in ("thinking", "redacted_thinking") for block in anthropic_blocks.values()):
+        for index, block in anthropic_blocks.items():
+            if block["type"] == "tool_use" and index in calls:
+                try:
+                    block["input"] = json.loads(calls[index]["function"]["arguments"])
+                except ValueError:
+                    block["input"] = {}
+        message.setdefault("thinking", {"connection": config.name})["blocks"] = [
+            anthropic_blocks[index] for index in sorted(anthropic_blocks)]
     cached = (usage.get("cached_tokens") if anthropic else
               usage.get("prompt_cache_hit_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens")))
     usage = {key: usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens")}

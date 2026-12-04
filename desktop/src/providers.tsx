@@ -3,11 +3,12 @@ import {ArrowDown, ArrowUp, Check, Cloud, Eye, EyeOff, GripVertical, Pencil, Plu
 import {mergeModels, moveModel, providerPresets} from './provider-data';
 import type {Provider, ProviderModel} from './provider-data';
 import {ThemeSettings} from './theme';
+import {CapabilitySettings, ModelMetadata} from './model-metadata';
 import './providers.css';
 
 type Request = <T extends object = object>(data: Record<string, unknown>) => Promise<{ok: true} & T>;
-type Diagnostic = {dns_ms: number | null; tls_ms: number | null; http_status: number | null; error: string | null; model?: string};
-const diagnosticHints: Record<string, string> = {
+export type Diagnostic = {dns_ms: number | null; tls_ms: number | null; http_status: number | null; error: string | null; model?: string};
+export const diagnosticHints: Record<string, string> = {
   InvalidCredentials: '凭据校验失败。请检查 API Key 和模型访问权限。',
   InvalidModelResponse: '接口已响应，但未返回兼容的模型回复。请检查 API 协议和端点。',
   'HTTP 404': '未找到接口或模型。请检查端点、协议和模型 ID。',
@@ -21,9 +22,10 @@ const blank = (): Provider => ({
   id: crypto.randomUUID(), name: '', preset: '', endpoint: '', protocol: 'openai', network_mode: 'system', proxy_url: '', models: [],
 });
 
-export function ProviderSettings({request, close, refresh, running, legacy, fallbackModels}: {
+export function ProviderSettings({request, close, refresh, running, legacy, fallbackModels, openPreferences}: {
   request: Request; close: () => void; refresh: () => Promise<void>; running: boolean; legacy: () => void;
   fallbackModels: {name: string; model: string; endpoint: string}[];
+  openPreferences: (page: 'search' | 'budget') => void;
 }) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [active, setActive] = useState<string | null>(null);
@@ -133,6 +135,8 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
       {!draft ? <>
         <div className="providers-toolbar">
           <button className="secondary-button" onClick={legacy}>旧模型连接</button>
+          <button className="secondary-button" onClick={() => openPreferences('search')}>联网搜索</button>
+          <button className="secondary-button" onClick={() => openPreferences('budget')}>任务提醒</button>
           <button className="primary-button" onClick={() => edit(blank())}><Plus size={16}/> 添加供应商</button>
         </div>
         <div className="provider-list">
@@ -141,6 +145,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
             <div className="provider-identity">
               <strong>{item.name}</strong>
               <small title={item.endpoint}>{item.models[0]?.id || item.endpoint}</small>
+              {item.models[0] && <ModelMetadata model={item.models[0]}/>}
             </div>
             <span className="provider-state" data-active={active === item.id}>{active === item.id ? <Radio size={14}/> : <Cloud size={14}/>}
               {active === item.id ? '当前激活' : '未激活'}
@@ -211,10 +216,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
             }}>
               <GripVertical size={15} className="provider-grip"/><code>{item.id}</code>
               {index === 0 && <small className="provider-default">默认</small>}
-              <span className="provider-limits">
-                {item.context_tokens !== null && <small>上下文 {item.context_tokens.toLocaleString()}</small>}
-                {item.max_output_tokens !== null && <small>输出 {item.max_output_tokens.toLocaleString()}</small>}
-              </span>
+              <ModelMetadata model={item}/>
               <button type="button" className="icon-button" aria-label={`上移 ${item.id}`} disabled={index === 0} onClick={() => reorder(index, index - 1)}><ArrowUp size={14}/></button>
               <button type="button" className="icon-button" aria-label={`下移 ${item.id}`} disabled={index === draft.models.length - 1} onClick={() => reorder(index, index + 1)}><ArrowDown size={14}/></button>
               <button type="button" className="icon-button" aria-label={`移除 ${item.id}`} onClick={() => setDraft({...draft, models: draft.models.filter(model => model.id !== item.id)})}><X size={14}/></button>
@@ -234,8 +236,16 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
               </select></label>
             </div>
             <details className="advanced" key={selectedModel.id}>
-              <summary>模型重试、备用与计价</summary>
+              <summary>模型能力、重试与计价</summary>
               <div>
+                <CapabilitySettings model={selectedModel} change={fields =>
+                  setDraft({...draft, models: draft.models.map(item => item.id === selectedModel.id ? {...item, ...fields} : item)})}/>
+                <label>上下文上限<input type="number" min="1" step="1" placeholder="默认 32768" value={selectedModel.context_tokens ?? ''}
+                  onChange={event => {
+                    const value = event.target.valueAsNumber;
+                    setDraft({...draft, models: draft.models.map(item => item.id === selectedModel.id
+                      ? {...item, context_tokens: Number.isNaN(value) ? null : value} : item)});
+                  }}/></label>
                 <label>模型请求重试次数<input required type="number" min="0" max="5" step="1" value={selectedModel.retries ?? 1}
                   onChange={event => setDraft({...draft, models: draft.models.map(item =>
                     item.id === selectedModel.id ? {...item, retries: event.target.valueAsNumber} : item)})}/></label>

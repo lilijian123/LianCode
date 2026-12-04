@@ -16,7 +16,7 @@ from ..memory.project import project_context_sections
 from ..orchestration import Planning
 from ..tools import ToolOutcome, Tools, WorkspaceReview, schema
 from ..tools.checkpoint import RoundCheckpoint
-from ..tools.permissions import ApprovalChoice, PermissionMode
+from ..tools.permissions import ApprovalChoice, ApprovalFeedback, PermissionMode
 from .capabilities import Capabilities
 from .model import IncompleteModelStream, ModelContextOverflow, connection_error, retry_model, stream, transient_model_error
 from .hooks import Hooks
@@ -34,18 +34,28 @@ class Agent:
     async def request(self, config, secret, messages, schemas, event, emit):
         request = await self.hooks.dispatch("BeforeModelRequest", {"messages": messages})
         messages = request["messages"]
-        if not self._failed_over:
+        has_images = any(isinstance(message.get("content"), list) for message in messages)
+        usable_fallback = self.fallback and (not has_images or self.fallback[1].vision)
+
+        async def send(client, connection, credential):
+            advertised = schemas if connection.tool_calling is not False else []
+            message, usage = await retry_model(
+                lambda: stream(client, connection, credential, messages, advertised, emit), connection.retries, event)
+            if connection.tool_calling is False and message.pop("tool_calls", None):
+                event("model_tools_unsupported", {"model": connection.model})
+            return message, usage
+
+        if not self._failed_over or not usable_fallback:
             try:
-                return await retry_model(lambda: stream(self.client, config, secret, messages, schemas, emit),
-                                         config.retries, event)
+                return await send(self.client, config, secret)
             except (httpx.HTTPError, IncompleteModelStream) as error:
-                if not self.fallback or not transient_model_error(error):
+                if not usable_fallback or not transient_model_error(error):
                     raise
                 self._failed_over = True
                 backup = self.fallback[1]
                 event("model_fallback", {"connection": backup.name, "model": backup.model, "from": config.name})
         client, backup, key = self.fallback
-        message, usage = await retry_model(lambda: stream(client, backup, key, messages, schemas, emit), backup.retries, event)
+        message, usage = await send(client, backup, key)
         return message, dict(usage, connection=backup.name, model=backup.model, context_limit=backup.context_tokens)
 
     async def run(self, task, project, config, secret, prompt, emit, *, approve=None, coordinator=False,
@@ -70,7 +80,7 @@ class Agent:
                 event("approval_requested", description)
                 accepted = await approve(description)
                 decision = (getattr(description, "reuse_label", "批准本轮同一操作") if accepted is ApprovalChoice.REUSE
-                            else ("批准" if accepted else "拒绝"))
+                            else "拒绝并反馈" if isinstance(accepted, ApprovalFeedback) else "批准" if accepted else "拒绝")
                 event("approval_decision", decision)
                 state("运行中")
                 return accepted
@@ -134,8 +144,7 @@ class Agent:
             submission = await hooks.dispatch("UserPromptSubmit", {"task": task, "project": project, "prompt": prompt})
             user_message = {"role": "user", "content": submission["prompt"]}
             user_id = self.store.add_message(task, user_message)
-            if code_checkpoint:
-                event("run_user_message", {"run": run, "message": user_id})
+            event("run_user_message", {"run": run, "message": user_id})
             await self.run_task(task, project_path, config, secret, event, state, emit, user_id, user_message,
                                 approve=approval, run=run, hooks=hooks, workspace=workspace,
                                 permission_mode=permission_mode,
@@ -177,7 +186,8 @@ class Agent:
     async def run_task(self, task, project, config, secret, event, state, emit, user_id, user_message,
                        approve=None, direct=None, unattended=False, job_control=None, run=None, *, hooks, workspace,
                        mcp_connections, coordinator=False, cooperating_writer=False,
-                       permission_mode: PermissionMode = "ask", project_sources=(), free_conversation=False):
+                       permission_mode: PermissionMode = "ask", project_sources=(), free_conversation=False,
+                       referenced_text="", images=(), steer=None):
         directory = (f"这是自由对话，独立工作目录为 {project}，无关联项目。" if free_conversation
                      else f"当前项目目录为 {project}。")
         identity = (f"你是 LianCode 的编程助手。{directory}仅以工具实际运行结果汇报检查。"
@@ -196,6 +206,9 @@ class Agent:
         command, _, body = user_message["content"].partition("\n")
         action, _, name = command.partition(" ")
         name = name.strip()
+        material = "\n\n用户为本轮附加的上下文\n\n" + referenced_text if referenced_text else ""
+        if material and (action == "/compact" or (action == "/goal" and name in ("status", "clear", ""))):
+            raise ContextLimit("此命令不接收附件，请先移除附件或输入任务")
         agents = {key: entry for key, entry in self.store.settings("agents").items() if entry["enabled"]}
         tools = Tools(project, approve, event, self.store, self.store.settings("disabled_tools"),
                       workspace.capture, hooks, permission_mode=permission_mode, http_client=self.client)
@@ -226,7 +239,7 @@ class Agent:
                                              child_history, tools.schemas(allowed_names),
                                              partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}"),
                                              event, lambda *_: None,
-                                             lambda _: None)
+                                             lambda _: None, images=images if action == "/agent" else ())
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, ContextLimit) as error:
                     reason = str(error) if isinstance(error, ContextLimit) else connection_error(error)
                     result = f"子代理失败 · {name} · {reason}"
@@ -282,7 +295,7 @@ class Agent:
             if direct:
                 result = await return_tool(*direct)
             elif action == "/agent":
-                result = await return_tool("delegate", {"name": name, "request": body})
+                result = await return_tool("delegate", {"name": name, "request": body + material})
             elif action == "/goal" and capabilities and (name in ("status", "clear") or not (name or body.strip())):
                 result = json.dumps(capabilities.goal.clear() if name == "clear" else capabilities.goal.status(),
                                     ensure_ascii=False)
@@ -292,7 +305,9 @@ class Agent:
                 planning = capabilities.planning if capabilities else Planning(self.store, project, task)
                 team = capabilities.collaboration.team if capabilities else Teams(self.store, task)
                 worktrees = capabilities.collaboration.worktrees if capabilities else Worktrees(self.store, task, project)
-                session = SessionContext(self.store, task, user_id, user_message)
+                contextual_user = (dict(user_message, content=user_message["content"] + material) if material
+                                   else user_message)
+                session = SessionContext(self.store, task, user_id, contextual_user)
 
                 async def summarize(old, records):
                     instruction = ("会话压缩。生成供另一轮编程继续使用的摘要。请保留用户目标、已确认的决定、"
@@ -331,7 +346,7 @@ class Agent:
                     return
                 await self.loop(config, secret, identity, [], model_schemas, return_tool, event, emit,
                                 lambda group: self.store.add_messages(task, group), prepare, capabilities,
-                                journal=(task, run) if run is not None else None)
+                                journal=(task, run) if run is not None else None, images=images, steer=steer)
                 return
             emit("text", result)
             self.store.add_message(task, {"role": "assistant", "content": result})
@@ -348,25 +363,45 @@ class Agent:
                 capabilities.drain()
 
     async def loop(self, config, secret, rules, history, schemas, invoke, event, emit, save, prepare=None,
-                   capabilities=None, journal=None):
+                   capabilities=None, journal=None, *, images=(), steer=None):
         tool_batches = 0
         rounds = 0
         recover_context = False
         while rounds < config.max_rounds:
+            if steer and steer():
+                history.extend(steer(True))
             if capabilities and (notes := capabilities.drain()):
-                save([{"role": "user", "content": "后台任务完成\n" + notes}])
+                save([{"role": "user", "content": "后台任务完成\n" + notes, "origin": "internal"}])
             messages = await prepare(force=recover_context) if prepare else context(rules, history, schemas, config.context_tokens)
             if prepare and journal:
                 event("context_window", {"input_tokens": size(messages) + size(schemas),
                                          "limit": config.context_tokens, "estimated": True})
             partial = []
+            thinking = []
+            thinking_ms = 0
 
             def relay(kind, value):
-                partial.append(value)
-                emit(kind, value)
+                nonlocal thinking_ms
+                if kind == "text":
+                    partial.append(value)
+                    emit(kind, value)
+                else:
+                    if kind == "reasoning_delta":
+                        thinking.append(value["text"])
+                    if kind == "reasoning_end":
+                        thinking_ms = value["elapsed_ms"]
+                    event(kind, value)
 
             try:
-                message, usage = await self.request(config, secret, messages, schemas, event, relay)
+                outgoing = messages
+                if images:
+                    index = next(index for index in range(len(messages) - 1, -1, -1)
+                                 if messages[index]["role"] == "user")
+                    parts = [{"type": "text", "text": messages[index]["content"]}]
+                    parts.extend({"type": "image_url", "image_url": {"url": image}} for image in images)
+                    outgoing = list(messages)
+                    outgoing[index] = dict(messages[index], content=parts)
+                message, usage = await self.request(config, secret, outgoing, schemas, event, relay)
             except ModelContextOverflow as error:
                 event("usage", {})
                 if not prepare or recover_context:
@@ -376,8 +411,11 @@ class Agent:
                 continue
             except (asyncio.CancelledError, httpx.HTTPError, ValueError, KeyError, TypeError) as error:
                 event("usage", {})
-                if partial:
-                    save([{"role": "assistant", "content": "".join(partial)}])
+                if partial or thinking:
+                    interrupted = {"role": "assistant", "content": "".join(partial)}
+                    if thinking:
+                        interrupted["thinking"] = {"text": "".join(thinking), "elapsed_ms": thinking_ms}
+                    save([interrupted])
                 if isinstance(error, IncompleteModelStream):
                     event("model_incomplete", {"has_text": bool(partial)})
                 raise
@@ -408,7 +446,9 @@ class Agent:
             try:
                 for index, (call, arguments) in enumerate(zip(calls, parsed)):
                     name = call["function"]["name"]
-                    if arguments is None:
+                    if steer and steer():
+                        result = "用户已发出转向指令，本次尚未开始的工具调用未执行。"
+                    elif arguments is None:
                         result = "工具参数必须是一个完整的 JSON 对象。请纠正参数后重新调用此工具。"
                         event("model_format_retry", {"tool": name})
                     else:
@@ -434,11 +474,13 @@ class Agent:
                 save(group)
             history.extend(group)
             if len(group) == 1:
+                if steer and steer():
+                    continue
                 observed = [*messages, message]
                 follow_up = await capabilities.before_stop(observed) if capabilities else ""
                 decision = await self.hooks.dispatch("Stop", {"message": message, "history": observed, "continue": follow_up})
                 if follow_up := decision["continue"]:
-                    steering = {"role": "user", "content": follow_up}
+                    steering = {"role": "user", "content": follow_up, "origin": "internal"}
                     save([steering])
                     history.append(steering)
                     continue

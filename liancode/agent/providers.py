@@ -17,7 +17,8 @@ from urllib.request import getproxies, proxy_bypass
 import httpx
 import keyring
 
-from .model import KEYRING_SERVICE, ModelConnection, anthropic_headers, connection_probe, retry_model, validate_probe
+from .model import (KEYRING_SERVICE, MODEL_CAPABILITIES, ModelConnection, anthropic_headers, connection_probe,
+                    retry_model, validate_probe)
 
 
 PROVIDER_OPERATIONS = {"provider_list", "provider_save", "provider_activate", "provider_discover", "provider_test"}
@@ -68,6 +69,12 @@ def _provider(raw):
             models[model_id]["retries"] = retries
         if fallback:
             models[model_id]["fallback"] = fallback
+        for field in MODEL_CAPABILITIES:
+            capability = model.get(field)
+            if capability is not None:
+                if type(capability) is not bool:
+                    raise ValueError
+                models[model_id][field] = capability
         for key in ("input_price", "output_price", "currency"):
             value = model.get(key, "")
             if not isinstance(value, str):
@@ -97,6 +104,20 @@ def model_catalog(provider, secret):
     if host == "api.deepseek.com":
         base = base.removesuffix("/v1/messages").removesuffix("/v1").removesuffix("/anthropic")
     return base + "/models", {"Authorization": f"Bearer {secret}"}
+
+
+def _catalog_model(row):
+    model = {"id": row["id"],
+             "context_tokens": _positive(row.get("context_window") or row.get("context_length")
+                                         or row.get("context_tokens") or row.get("max_input_tokens")),
+             "max_output_tokens": _positive(row.get("max_output_tokens"))}
+    advertised = row.get("capabilities")
+    if isinstance(advertised, dict):
+        for field in MODEL_CAPABILITIES:
+            value = advertised.get(field)
+            if type(value) is bool:
+                model[field] = value
+    return model
 
 
 async def _diagnose(client, url, headers, provider, config=None, body=None):
@@ -195,7 +216,14 @@ class Providers:
     def current_model(self):
         state = self._load()
         provider = state["providers"].get(state["active"])
-        return f"provider:{provider['id']}:{provider['models'][0]['id']}" if provider else None
+        return f"provider:{provider['id']}:{provider['models'][0]['id']}" if provider and provider["models"] else None
+
+    def has_usable_connection(self):
+        try:
+            return any(provider["models"] and keyring.get_password(KEYRING_SERVICE, f"provider:{identifier}")
+                       for identifier, provider in self._load()["providers"].items())
+        except keyring.errors.KeyringError:
+            return False
 
     def connections(self):
         result = {}
@@ -213,7 +241,8 @@ class Providers:
                                context_tokens=model["context_tokens"] or 32_768,
                                input_price=model.get("input_price", ""), output_price=model.get("output_price", ""),
                                currency=model.get("currency", ""), units=model.get("units", 1_000_000),
-                               retries=model.get("retries", 1), fallback=model.get("fallback", ""))
+                               retries=model.get("retries", 1), fallback=model.get("fallback", ""),
+                               **{field: model.get(field) for field in MODEL_CAPABILITIES})
 
     def runtime(self, name):
         if not name or not name.startswith("provider:") or name.count(":") < 2:
@@ -304,11 +333,7 @@ class Providers:
             try:
                 response = await client.get(url, headers=headers)
                 response.raise_for_status()
-                models = [{"id": row["id"],
-                           "context_tokens": _positive(row.get("context_window") or row.get("context_length")
-                                                       or row.get("context_tokens") or row.get("max_input_tokens")),
-                           "max_output_tokens": _positive(row.get("max_output_tokens"))}
-                          for row in response.json()["data"] if isinstance(row.get("id"), str)]
+                models = [_catalog_model(row) for row in response.json()["data"] if isinstance(row.get("id"), str)]
             except httpx.HTTPStatusError as error:
                 code = error.response.status_code
                 return {"ok": False, "error": "InvalidCredentials" if code in (401, 403) else f"HTTP {code}"}

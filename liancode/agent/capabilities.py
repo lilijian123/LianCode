@@ -6,8 +6,8 @@ from pathlib import Path
 
 from ..collaboration import Collaboration
 from ..orchestration import GoalController, Planning, WorkflowRuntime, register_planning, register_workflow
-from ..tools import BUILTINS, Tools, WorkspaceReview, schema
-from ..tools.permissions import PermissionDenied
+from ..tools import ApprovalDenied, BUILTINS, Tools, WorkspaceReview, schema
+from ..tools.permissions import ApprovalFeedback, PermissionDenied
 from ..tools.shell import command
 
 
@@ -71,8 +71,9 @@ class Capabilities:
                     raise ValueError("只有待验收任务可以裁定")
                 binding = worktrees.binding_for(key)
                 decision = "接受" if accept else "拒绝"
-                if not await self.approve(f"{decision}任务验收 · {task['subject']}\n{task['review_evidence']}\n{binding['path']}"):
-                    raise PermissionDenied("任务验收裁定未获批准")
+                answer = await self.approve(f"{decision}任务验收 · {task['subject']}\n{task['review_evidence']}\n{binding['path']}")
+                if not answer:
+                    raise ApprovalDenied("任务验收裁定未获批准", answer)
                 result = team.resolve_review(key, binding["lease_version"], accept)
                 if accept:
                     result["disposition"] = await worktrees.plan_disposition(key)
@@ -309,8 +310,11 @@ class Capabilities:
             names = [member["name"] for member in team.list() if member["status"] not in ("stopped", "interrupted")]
 
             async def poll(name):
-                if not asks or await self.approve(f"推进队友 · {name}\n项目 · {self.project}"):
+                answer = await self.approve(f"推进队友 · {name}\n项目 · {self.project}") if asks else True
+                if answer:
                     return await self.run_ready_worker(name)
+                if isinstance(answer, ApprovalFeedback):
+                    return {"status": "用户拒绝", "detail": f"用户的修改意见：{answer.text}"}
 
             results = await asyncio.gather(*(poll(name) for name in names))
             return "\n".join(f"{name} · {result.get('status', '已返回')} · {result['detail'][:2500]}"
@@ -320,8 +324,11 @@ class Capabilities:
             name = member["name"]
             if name in self.failed_teammates or not team.has_work(member, tasks):
                 continue
-            if asks and not await self.approve(f"推进队友 · {name}\n项目 · {self.project}"):
+            answer = await self.approve(f"推进队友 · {name}\n项目 · {self.project}") if asks else True
+            if not answer:
                 self.failed_teammates.add(name)
+                if isinstance(answer, ApprovalFeedback):
+                    updates.append(f"{name} · 用户拒绝 · 用户的修改意见：{answer.text}")
                 continue
             result = await team.run_idle(name, tasks, self.teammate)
             if result is None:

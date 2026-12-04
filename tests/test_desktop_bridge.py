@@ -178,6 +178,81 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target.read_bytes(), b"before\r\n")
         self.assertEqual(len(store.events(task, "rollback_applied")), 1)
 
+    async def test_explicit_context_and_rejection_feedback_reach_the_running_model(self):
+        payloads = []
+
+        async def model(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                length = int(next(row.split(b":", 1)[1] for row in headers.splitlines()
+                                  if row.lower().startswith(b"content-length:")))
+                payloads.append(json.loads(await reader.readexactly(length)))
+                delta = {"content": "已根据意见继续"} if len(payloads) > 1 else {
+                    "tool_calls": [{"index": 0, "id": "write", "function": {
+                        "name": "write_file", "arguments": json.dumps({"path": "src/session.txt", "text": "replacement"})}}]}
+                body = ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\ndata: [DONE]\n\n").encode()
+                writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                             + str(len(body)).encode() + b"\r\n\r\n" + body)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        store = Store(self.database)
+        task = store.new_task(str(self.project), "引用和反馈")
+        (self.project / "src").mkdir()
+        source = self.project / "src" / "session.txt"
+        source.write_text("original context", encoding="utf-8")
+        store.event(task, None, "check", "最近测试失败日志")
+        options = await self.request("context_search", project=str(self.project), task=task, query="sst")
+        self.assertIn({"kind": "file", "name": "src/session.txt"}, options["items"])
+        options = await self.request("context_search", project=str(self.project), task=task, query="")
+        self.assertIn({"kind": "directory", "name": "src"}, options["items"])
+        self.assertIn({"kind": "diff", "name": "Git Diff"}, options["items"])
+        self.assertIn({"kind": "output", "name": "近期终端/测试输出"}, options["items"])
+        image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j7gAAAABJRU5ErkJggg=="
+        async with await asyncio.start_server(model, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            config = {"name": "fixture", "endpoint": f"http://127.0.0.1:{port}/v1", "model": "fixture"}
+            self.assertTrue((await self.request("save_model", config=config))["ok"])
+            attachments = [{"kind": "file", "name": "src/session.txt"},
+                           {"kind": "output", "name": "近期终端/测试输出"},
+                           {"kind": "text", "name": "notes.txt", "data": "dragged content"},
+                           {"kind": "image", "name": "screenshot.png", "data": image}]
+            submit = {"task": task, "request_id": "context-run", "prompt": "检查应用",
+                      "model": "fixture", "attachments": attachments}
+            self.assertEqual(await self.request("submit", **submit), {"ok": False, "error": "vision_required"})
+            self.assertTrue((await self.request("save_model", config=dict(config, vision=True)))["ok"])
+            reader, _ = await self.subscribe(task, 0)
+            self.assertTrue((await self.request("submit", **submit))["ok"])
+            async with asyncio.timeout(12):
+                while line := await reader.readline():
+                    if approval := json.loads(line).get("snapshot", {}).get("approval"):
+                        break
+            self.assertEqual(approval["preview"]["kind"], "diff")
+            self.assertIn("-original context", approval["preview"]["diff"])
+            self.assertIn("+replacement", approval["preview"]["diff"])
+            approval_id = approval["approval_id"]
+            self.assertEqual(await self.request("approve", task=task, approval_id=approval_id,
+                                                allow=True, feedback="先解释方案"), {"ok": False, "error": "invalid_request"})
+            self.assertTrue((await self.request("approve", task=task, approval_id=approval_id, allow=False,
+                                                feedback="先解释方案"))["ok"])
+            async with asyncio.timeout(10):
+                while line := await reader.readline():
+                    frame = json.loads(line)
+                    if not frame.get("snapshot", {}).get("active", True):
+                        break
+        self.assertEqual(source.read_text(encoding="utf-8"), "original context")
+        self.assertEqual(len(payloads), 2)
+        initial = next(row["content"] for row in payloads[0]["messages"] if row["role"] == "user")
+        self.assertIn("original context", initial[0]["text"])
+        self.assertIn("最近测试失败日志", initial[0]["text"])
+        self.assertIn("dragged content", initial[0]["text"])
+        self.assertEqual(initial[1], {"type": "image_url", "image_url": {"url": image}})
+        self.assertIn("先解释方案", payloads[1]["messages"][-1]["content"])
+        self.assertEqual(store.messages(task)[0]["content"], "检查应用")
+        self.assertEqual(store.messages(task)[-1]["content"], "已根据意见继续")
+
     async def request(self, op, *, authenticated=True, **fields):
         reader, writer = await asyncio.open_connection(self.host, self.port)
         try:
@@ -195,6 +270,7 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
     async def test_workspace_uses_shared_navigation_settings(self):
         self.assertEqual(await self.request("workspace", authenticated=False), {"ok": False, "error": "unauthorized"})
         self.assertEqual((await self.request("workspace"))["projects"], [])
+        self.assertFalse((await self.request("workspace"))["has_usable_model"])
         self.assertFalse((await self.request("add_project", path=str(self.workspace / "missing")))["ok"])
         self.assertEqual(await self.request("add_project", path=str(self.project)),
                          {"ok": True, "project": str(self.project)})
@@ -211,6 +287,58 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["selected_conversations"], {str(self.project): None})
         self.assertEqual(Store(self.database).settings("ui")["projects"], [str(self.project)])
         self.assertEqual((await self.request("list_tasks"))["tasks"], [renamed["task"]])
+
+    async def test_workspace_connection_and_task_limit_preferences(self):
+        config = {"name": "test", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture",
+                  "tool_calling": False, "vision": True}
+        self.assertTrue((await self.request("save_model", config=config))["ok"])
+        workspace = await self.request("workspace")
+        self.assertTrue(workspace["has_usable_model"])
+        self.assertIs(workspace["models"][0]["tool_calling"], False)
+        self.assertIs(workspace["models"][0]["vision"], True)
+
+        task = Store(self.database).new_task(str(self.project), "任务提醒")
+        defaults = {"cost": "1.25", "currency": "USD", "rounds": 2}
+        override = {"cost": "", "currency": "CNY", "rounds": 4}
+        self.assertEqual((await self.request("budget_save", budget=defaults))["budget"], defaults)
+        self.assertEqual((await self.request("snapshot", task=task))["budget"], defaults)
+        self.assertEqual((await self.request("budget_save", task=task, budget=override))["budget"], override)
+        self.assertEqual((await self.request("budget_get", task=task))["override"], override)
+        self.assertFalse((await self.request("budget_save", task=task, budget=dict(override, rounds=-1)))["ok"])
+        self.assertEqual((await self.request("snapshot", task=task))["budget"], override)
+        self.assertEqual((await self.request("budget_save", task=task, budget=None))["budget"], defaults)
+
+    async def test_project_file_tree_combines_git_status_and_read_only_preview(self):
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.project), *args], check=True, capture_output=True)
+
+        git("init")
+        (self.project / "src").mkdir()
+        edited = self.project / "src" / "main.py"
+        deleted = self.project / "old.txt"
+        edited.write_text("keep\noriginal\n", encoding="utf-8")
+        deleted.write_text("deleted\n", encoding="utf-8")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "baseline")
+        edited.write_text("keep\nchanged\n", encoding="utf-8")
+        deleted.unlink()
+        (self.project / "staged.txt").write_text("added\n", encoding="utf-8")
+        git("add", "staged.txt")
+        (self.project / "untracked.txt").write_text("new\n", encoding="utf-8")
+        await self.request("add_project", path=str(self.project))
+        project = str(self.project)
+        tree = await self.request("project_files", project=project)
+        self.assertEqual({row["path"]: row["status"] for row in tree["files"]},
+                         {"src/main.py": "M", "old.txt": "D", "staged.txt": "A", "untracked.txt": "U"})
+        preview = await self.request("project_file", project=project, path="src/main.py")
+        self.assertEqual(preview["content"], "keep\nchanged\n")
+        self.assertEqual(preview["changed"], [[2, 2]])
+        self.assertIn("-original", preview["diff"])
+        removed = await self.request("project_file", project=project, path="old.txt")
+        self.assertTrue(removed["deleted"])
+        self.assertEqual(removed["content"], "deleted\n")
+        self.assertFalse((await self.request("project_file", project=project, path="../outside.txt"))["ok"])
+        self.assertFalse((await self.request("project_files", project=str(self.workspace)))["ok"])
 
     async def test_direct_tool_uses_normal_approval_and_binds_the_receipt(self):
         await self.request("add_project", path=str(self.project))

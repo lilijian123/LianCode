@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "active": true,
+    "resources": {
+      "target/desktop-package/runtime/": "python/"
+    },
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper" }
+    }
+  }
+}

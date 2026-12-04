@@ -6,16 +6,18 @@ import json
 import os
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, suppress
+from contextvars import Context
 from hashlib import sha256
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from typing import NotRequired, TypedDict
 
 from ..storage import Store
-from ..tools.permissions import ApprovalChoice, ReusableApprovalPrompt
+from ..tools.permissions import ApprovalChoice, ApprovalFeedback, ReusableApprovalPrompt
 
 Dispatch = Callable[
-    [int, str, Callable[[str, object], None], Callable[[str], Awaitable[bool | ApprovalChoice]]], Awaitable[str]
+    [int, str, Callable[[str, object], None], Callable[[str], Awaitable[bool | ApprovalChoice | ApprovalFeedback]]],
+    Awaitable[str]
 ]
 
 
@@ -54,6 +56,7 @@ class Approval(TypedDict):
     description: str
     can_reuse: NotRequired[bool]
     reuse_label: NotRequired[str]
+    preview: NotRequired[dict]
 
 
 class LocalSessionServer:
@@ -66,12 +69,13 @@ class LocalSessionServer:
         self._token = token
         self._dispatch = dispatch
         self._runs: dict[int, asyncio.Task[str]] = {}
-        self._approvals: dict[int, tuple[Approval, asyncio.Future[bool | ApprovalChoice]]] = {}
+        self._approvals: dict[int, tuple[Approval, asyncio.Future[bool | ApprovalChoice | ApprovalFeedback]]] = {}
         self._subscribers: dict[int | None, set[asyncio.Event]] = {}
+        self.on_branch = None
         store.event_changed = self._notify
 
     async def start(self, port: int = 0) -> asyncio.Server:
-        return await asyncio.start_server(self._connection, "127.0.0.1", port)
+        return await asyncio.start_server(self._connection, "127.0.0.1", port, limit=8 * 1024 * 1024)
 
     async def _connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         authenticated = False
@@ -156,13 +160,44 @@ class LocalSessionServer:
     def _submission_busy(self, task, details):
         return task in self._runs
 
+    def _branch(self, task, anchor, mode, prompt):
+        branch, prompt = self.store.branch_task(task, anchor, mode, prompt)
+        if self.on_branch:
+            branch = self.on_branch(task, branch)
+        self.store.event(branch["id"], None, "branch_created", {"source": task, "message": anchor, "mode": mode})
+        return {"ok": True, "task": branch, "prompt": prompt}
+
+    def steering(self, task):
+        def read(consume=False):
+            if not consume:
+                return [item for item in self.store.session_inputs(task) if item["kind"] == "steer"]
+            applied = self.store.apply_steering(task)
+            for item, _ in applied:
+                self.store.event(task, None, "session_input_applied", {"id": item["id"], "kind": "steer"})
+            return [message for _, message in applied]
+        return read
+
+    def _start_next(self, task):
+        inputs = self.store.session_inputs(task)
+        next_input = next((item for item in inputs if item["kind"] == "queue"), None)
+        if next_input is None:
+            return {"ok": True, "started": False}
+        result = Context().run(self._request, {"op": "submit", "task": task,
+                                                 "prompt": next_input["prompt"], "request_id": next_input["id"]})
+        if not result["ok"]:
+            return result
+        self.store.save("session_inputs", str(task), [item for item in inputs if item["id"] != next_input["id"]])
+        self.store.event(task, None, "session_input_applied", {"id": next_input["id"], "kind": "queue"})
+        return {"ok": True, "started": True}
+
     def _request(self, request):
         operation = request.get("op")
         if operation == "ping":
             return {"ok": True}
         if operation == "list_tasks":
             return {"ok": True, "tasks": self.store.task_catalog()}
-        if operation not in ("submit", "snapshot", "events", "stop", "approve"):
+        if operation not in ("submit", "snapshot", "events", "stop", "approve",
+                             "branch", "queue", "steer", "queue_next", "read_project_file"):
             return {"ok": False, "error": "unknown_operation"}
         task = request.get("task")
         if type(task) is not int or not 0 < task < 2**53:
@@ -175,10 +210,59 @@ class LocalSessionServer:
         pending = self._approvals.get(task)
         if operation == "snapshot":
             records = self.store.message_records(task)
+            messages = []
+            for _, body in records:
+                if "thinking" in body:
+                    thinking = body["thinking"]
+                    body = dict(body, thinking={key: thinking[key] for key in ("text", "elapsed_ms") if key in thinking})
+                messages.append(body)
             return {"ok": True, "task": details, "active": active is not None,
-                    "event_seq": self.store.event_cursor(task), "messages": [body for _, body in records],
+                    "event_seq": self.store.event_cursor(task), "messages": messages,
                     "message_ids": [key for key, _ in records],
+                    "inputs": self.store.session_inputs(task),
                     "approval": pending[0] if pending and not pending[1].done() else None}
+        if operation == "branch":
+            anchor, mode, prompt = request.get("message_id"), request.get("mode"), request.get("prompt")
+            if (type(anchor) is not int or anchor <= 0 or mode not in ("fork", "regenerate", "edit")
+                    or mode == "edit" and (not isinstance(prompt, str) or not prompt.strip())):
+                return {"ok": False, "error": "invalid_request"}
+            if active is not None:
+                return {"ok": False, "error": "task_busy"}
+            try:
+                return self._branch(task, anchor, mode, prompt.strip() if mode == "edit" else None)
+            except ValueError as error:
+                return {"ok": False, "error": str(error)}
+        if operation == "read_project_file":
+            name = request.get("path")
+            if not isinstance(name, str) or not name or Path(name).is_absolute():
+                return {"ok": False, "error": "invalid_request"}
+            root = Path(details["project"]).resolve()
+            try:
+                path = (root / name).resolve()
+                if not path.is_relative_to(root) or {".git", ".harness"} & set(path.relative_to(root).parts):
+                    return {"ok": False, "error": "文件超出工作区"}
+                with path.open(encoding="utf-8") as source:
+                    text = source.read(60001)
+                return {"ok": True, "path": path.relative_to(root).as_posix(),
+                        "content": text[:60000], "truncated": len(text) > 60000}
+            except (OSError, ValueError):
+                return {"ok": False, "error": "工作区文件不存在或无法作为 UTF-8 文本打开"}
+        if operation in ("queue", "steer"):
+            prompt = request.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                return {"ok": False, "error": "invalid_request"}
+            if active is None:
+                return Context().run(self._request, {"op": "submit", "task": task, "prompt": prompt,
+                                                     "request_id": token_urlsafe()})
+            item = {"id": token_urlsafe(), "kind": operation, "prompt": prompt.strip()}
+            inputs = self.store.session_inputs(task)
+            self.store.save("session_inputs", str(task), [*inputs, item])
+            self.store.event(task, None, "session_input_pending", {"id": item["id"], "kind": operation})
+            return {"ok": True}
+        if operation == "queue_next":
+            if active is not None:
+                return {"ok": False, "error": "task_busy"}
+            return self._start_next(task)
         if operation == "events":
             after = request.get("after", 0)
             if type(after) is not int or not 0 <= after < 2**53:
@@ -192,6 +276,11 @@ class LocalSessionServer:
             reuse = request.get("reuse", False)
             if not isinstance(approval_id, str) or type(allow) is not bool or type(reuse) is not bool:
                 return {"ok": False, "error": "invalid_request"}
+            feedback = request.get("feedback")
+            if "feedback" in request and (not isinstance(feedback, str) or not feedback.strip()
+                                          or len(feedback) > 500 or "\n" in feedback or "\r" in feedback
+                                          or allow or reuse):
+                return {"ok": False, "error": "invalid_request"}
             if pending is None or pending[0]["approval_id"] != approval_id or pending[1].done():
                 return {"ok": False, "error": "approval_not_pending"}
             if reuse and (not allow or not pending[0].get("can_reuse")):
@@ -199,8 +288,11 @@ class LocalSessionServer:
             record = {"approval_id": approval_id, "allow": allow}
             if reuse:
                 record["reuse"] = True
+            if feedback:
+                record["feedback"] = feedback.strip()
             self.store.event(task, None, "transport_approval_decided", record)
-            pending[1].set_result(ApprovalChoice.REUSE if reuse else allow)
+            answer = ApprovalFeedback(record["feedback"]) if feedback else ApprovalChoice.REUSE if reuse else allow
+            pending[1].set_result(answer)
             return {"ok": True}
 
         prompt, request_id = request.get("prompt"), request.get("request_id")
@@ -225,8 +317,10 @@ class LocalSessionServer:
         def emit(kind: str, data: object):
             self.store.event(task, None, kind, data)
 
-        async def approve(description: str) -> bool | ApprovalChoice:
+        async def approve(description: str) -> bool | ApprovalChoice | ApprovalFeedback:
             approval: Approval = {"approval_id": token_urlsafe(), "description": description}
+            if preview := getattr(description, "preview", None):
+                approval["preview"] = preview
             if isinstance(description, ReusableApprovalPrompt):
                 approval["can_reuse"] = True
                 if label := getattr(description, "reuse_label", ""):
@@ -250,3 +344,12 @@ class LocalSessionServer:
         else:
             status = completed.result()
         self.store.event(task, None, "transport_finished", {"request_id": request_id, "status": status})
+        self._finish_inputs(task, status)
+
+    def _finish_inputs(self, task, status):
+        inputs = self.store.session_inputs(task)
+        if any(item["kind"] == "steer" for item in inputs):
+            self.store.save("session_inputs", str(task), [dict(item, kind="queue") for item in inputs])
+            self.store.event(task, None, "session_input_waiting", {})
+        if status == "已完成" and inputs:
+            self._start_next(task)

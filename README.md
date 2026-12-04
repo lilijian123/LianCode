@@ -14,11 +14,35 @@ uv run --no-sync python -m liancode.desktop
 
 启动命令会打开 Tauri 桌面窗口并启动 Python 本机服务。Windows 继续使用 `%LOCALAPPDATA%\LianCode\liancode.db` 和系统凭据库，已有的项目、模型配置和对话可直接读取。通过 `--database <路径>` 指定其他数据库。
 
-在「设置 → 模型供应商」添加连接。选择预设、填入 API Key，再拉取和选择模型。将所需模型移到列表第一行可设为该供应商的默认模型。选择「测试与计价模型」后，可发送最小推理请求，并为该模型设置输入单价、输出单价、币种和计价单位。尚无模型时可测试网络。「连接测试」报告 DNS、TLS 和 HTTP 结果。供应商保存在 `~/.harness/providers.json`，密钥保存在系统凭据库。DeepSeek 预设默认直连，其他连接可选择跟随系统或自定义代理。
+在「设置 → 模型供应商」添加连接。选择预设、填入 API Key，再拉取和选择模型。将所需模型移到列表第一行可设为该供应商的默认模型。选择「测试与配置模型」后，可发送最小推理请求，并为该模型设置输入单价、输出单价、币种和计价单位。尚无模型时可测试网络。「连接测试」报告 DNS、TLS 和 HTTP 结果。供应商保存在 `~/.harness/providers.json`，密钥保存在系统凭据库。DeepSeek 预设默认直连，其他连接可选择跟随系统或自定义代理。
+
+首次启动可跟随两步引导，先选预设、填写 API Key 并测试推理，再打开本地项目或开启自由对话。模型列表和输入框可查看 Tool Calling、Vision、Reasoning、上下文上限及已配置单价。供应商目录未提供能力信息时显示「未知」，可在模型设置中手动声明。
+
+输入区显示当前会话的累计费用估算，按币种分别汇总，缺少用量或单价时标记为部分估算。可在「设置 → 任务提醒」配置默认或当前会话的累计费用和主 Agent 请求轮次提醒，达到阈值后任务仍可继续运行。
 
 可在项目中开始对话，也可直接使用「自由对话」。发送第一条消息时生成标题。项目及其来源和对话归属保存在 `~/.harness/workspace.json`。使用项目或对话行的右键菜单可管理来源、改名、移动或删除。附加项目源会出现在模型上下文中，文件工具仍使用项目的主目录。
 
 已有任务也可以通过本机会话服务在 Ink 终端继续，见 [终端启动步骤](tui/README.md#运行终端界面)。
+
+## 安装包
+
+- **Windows x64**：双击 `*-setup.exe`（NSIS）或 `*.msi`，安装后从开始菜单打开 LianCode。安装程序会在缺少 WebView2 时启动其安装流程，此时需要联网。
+- **macOS**：下载与处理器对应的 `*.dmg`（Apple Silicon 或 Intel），打开后将 LianCode 拖到「应用程序」。对外分发使用 Developer ID 签名并通过 Apple 公证的包。
+
+安装包内含 Python 3.13 和锁定的 Sidecar 依赖。用户无需安装 Python、uv、Node.js、Rust 或 C++ Build Tools。Git 状态和 VS Code 联动仍使用本机的 Git 和编辑器。
+
+### 从源码打包
+
+在对应系统和架构上，构建机需准备 [Tauri 的平台构建依赖](https://v2.tauri.app/start/prerequisites/)、Node.js 22.12+ 和 uv。Windows 使用 Rust MSVC 工具链，MSI 额外要求启用 Windows 的 VBSCRIPT 功能。macOS 安装 Xcode 命令行工具。
+
+```sh
+npm --prefix desktop ci
+npm --prefix desktop run package:desktop
+```
+
+脚本准备 uv 管理的便携 Python，根据 `uv.lock` 安装运行依赖，构建当前源码的 wheel，并运行 Sidecar 启动检查。常规开发启动无需准备嵌入式运行时。安装包位于 `desktop/src-tauri/target/release/bundle/`。只准备并检查运行时可用 `npm --prefix desktop run package:desktop -- --runtime-only`。
+
+[Desktop packages](.github/workflows/desktop-packages.yml) 可手动运行，也会在推送 `v*` 标签时构建 Windows 和两种 macOS 架构。下载对应 Job 的 Artifact 即可取得安装包。macOS 发布时配置 `APPLE_CERTIFICATE`、`APPLE_CERTIFICATE_PASSWORD` 和 `APPLE_SIGNING_IDENTITY`，以及用于公证的 `APPLE_ID`、`APPLE_PASSWORD` 和 `APPLE_TEAM_ID`。本地构建可使用钥匙串里的 Developer ID 证书并设置同名签名与公证环境变量。未配置证书时生成用于本地测试的临时签名包。见 [Tauri macOS 签名说明](https://v2.tauri.app/distribute/sign/macos/)。
 
 ## 工作台
 
@@ -27,14 +51,20 @@ uv run --no-sync python -m liancode.desktop
 - 模型设置可配置临时故障重试次数与自动备用模型。模型输出中断时，对话保留已生成的文本，可在界面继续或重试。
 - 副作用操作走审批。适用的本地文件操作可以选择本轮同文件同类批准。主对话显示当前动作，`Ctrl+T` 打开实时工具详情。「查看全部工具调用」可回看历史，右侧详情也包含文件差异、检查和用量。
 - 设置顶部可切换浅色、暖色和深色。按 `Ctrl+B` 收起或展开侧栏。
+- 工作台右上角可打开「项目文件树」。文件标记区分 Git 修改 `M`、暂存新增 `A`、删除 `D`、未跟踪 `U` 及本轮 Agent 改动。点击文件可查看带变更高亮的只读预览，并用 VS Code 或系统默认文本编辑器打开。树会随本轮文件变更刷新，也可手动刷新外部改动。
+- `Ctrl+K`（macOS 为 `Cmd+K`）打开命令面板，可搜索项目、对话、模型、权限和已启用的 Skill。输入框在光标位于首行或末行时，可用 `↑ / ↓` 浏览本会话的发送历史。按 `Esc` 先关闭打开的弹层，运行中再按可停止生成。
 - 输入区可以为当前对话切换下一轮使用的模型。选择按对话保存，历史答复保留原模型标识。输入区下方显示最近一次请求的上下文占用和缓存命中率，供应商未返回缓存统计时显示「未报告」。
 - 从工作台右上角可打开新窗口。每个窗口在输入区选择权限档位，新窗口默认「请求批准」。档位随请求提交，已在执行的请求按其启动时的档位处理。
   - 「请求批准」按常规流程询问，适用时可选择本轮同文件同类批准。
   - 「帮我批准」自动批准符合现有权限规则的工作区本地文件操作，命令和外部工具仍按常规审批。
   - 「完全访问权限」自动通过符合规则的常规工具审批。项目的拒绝、每次询问和禁止操作继续生效。
 - 输入区的「可用指令」可插入 `/skill 名称`、`/agent 名称` 和目标管理指令，再继续编辑。侧栏可打开扩展、项目记忆、工具目录、工具结果和自动化面板。
+- 输入 `@` 可按相对路径引用文件或目录，也可附加 Git Diff 和本对话的近期终端或测试输出。可以把 UTF-8 文本文件拖进输入区，或在模型设置中启用图片输入后粘贴截图。引用和附件随本轮请求发送。
+- 文件审批会预览增删差异，命令审批会显示工作目录、完整命令和风险。使用「拒绝并给出修改意见」可把反馈交给 Agent 继续本轮。
+- 模型提供的思考输出默认折叠，展开后可实时查看。代码块可复制，并可打开带相对路径标记的工作区文件。编辑历史消息或重新生成会创建新分支，助手回复也可直接作为分支起点。
+- Agent 运行时可以继续输入。回车将文字加入下一轮，「转向」会在下一个工具边界应用补充说明。中断或失败时，待处理指令保存在会话里，可手动运行下一条。
 - 扩展面板可管理 Skill、MCP 和子代理。工具目录可设置项目权限并通过常规审批调用工具。自动化面板使用既有任务和计划记录，工作台启动时会执行已到期且配置了模型的定时任务。
-- 工具目录包括 `web_search`、`fetch_url`、`todo_write`、`diff_preview` 和 `run_tests`。联网搜索读取环境变量 `LIANCODE_SEARXNG_URL`，所连 SearXNG 需要启用 JSON 输出。测试工具先展示检测到的命令；可以只批准本次，也可以记住批准。Node 项目使用相同包管理器和相同测试声明时可以复用，Python 记忆按测试目录保存。
+- 工具目录包括 `web_search`、`fetch_url`、`todo_write`、`diff_preview` 和 `run_tests`。可在「设置 → 联网搜索」配置并测试 SearXNG 地址，留空时读取 `LIANCODE_SEARXNG_URL`。SearXNG 需要启用 JSON 输出。搜索未配置或不可用时，会话提示原因并提供设置入口。已知网页地址可用 `fetch_url` 读取。测试工具先展示检测到的命令；可以只批准本次，也可以记住批准。Node 项目使用相同包管理器和相同测试声明时可以复用，Python 记忆按测试目录保存。
 - 有审批入口的执行在任务开始时采集项目 Diff 基线，范围排除版本库元数据、常见依赖缓存和符号链接。文本 Diff 使用 UTF-8。大于 1 MiB 的文件按内容摘要比较并显示变更类型。
 - 桌面会话的代码快照可从有文件变更的回复旁打开。Git 项目采集已跟踪文件和未被忽略的文件。预览会列出新增、修改和删除的文件。如果目标文件在该轮之后有变动，整个回滚会保留原状。快照以压缩文件保存在应用数据库旁的本地目录。
 
@@ -43,6 +73,7 @@ uv run --no-sync python -m liancode.desktop
 ```text
 LianCode/
 ├── desktop/
+│   ├── scripts/             便携 Python 准备和桌面安装包构建
 │   ├── src/                 React 工作台、会话与执行详情、设置和各功能面板
 │   ├── src-tauri/           Rust 原生宿主、窗口管理和 Python 服务进程
 │   └── test/                桌面前端测试
@@ -61,6 +92,7 @@ LianCode/
 │   ├── storage.py           SQLite 会话、执行事件、设置和检查点
 │   └── ui/                  旧 PySide6 界面的面板和主题
 ├── tests/                   Python 核心、桥接、工具和 Harness 集成测试
+├── .github/workflows/       Windows 和 macOS 安装包构建
 ├── docs/                    使用文档、设计规格和实施计划
 ├── .gitignore               Git 忽略规则
 ├── LianCode 项目开发书.md      产品设计稿
@@ -73,7 +105,7 @@ LianCode/
 
 ### 桌面和终端入口
 
-- **桌面端**由 `liancode.desktop` 调用 `tauri_launcher.py` 拉起 Tauri。Rust 宿主启动 [Python 会话服务](liancode/agent/sidecar.py) 的桌面模式。React 通过 `desktop_request` 把提交、审批和停止等操作交给 Rust，再由 Rust 经带令牌认证的本机 TCP 连接转发给 [桌面桥接](liancode/agent/desktop_bridge.py)。会话快照和增量事件经 Tauri Channel 推送。Rust 检测到 Sidecar 退出或心跳持续失败时会退避重启，界面重连后从最后收到的事件序号补齐。
+- **桌面端**通过安装后的 Tauri 程序启动，源码模式可经 `liancode.desktop` 调用 `tauri_launcher.py` 启动。Rust 宿主运行 [Python 会话服务](liancode/agent/sidecar.py) 的桌面模式，安装版优先使用内置 Python。React 通过 `desktop_request` 把提交、审批、停止和项目文件浏览等操作交给 Rust，再由 Rust 经带令牌认证的本机 TCP 连接转发给 [桌面桥接](liancode/agent/desktop_bridge.py)。会话快照和增量事件经 Tauri Channel 推送。Rust 检测到 Sidecar 退出或心跳持续失败时会退避重启，界面重连后从最后收到的事件序号补齐。
 - **终端端**由 [Ink 会话客户端](tui/src/session.ts) 直接连接单独启动的 Python 会话服务，通过相同的本机协议列出和继续已有会话。两种模式都由 [会话传输层](liancode/agent/transport.py) 管理运行、审批和事件回读，并通过 `sidecar.py` 调用同一个 Python Agent 核心。同一个数据库由一个会话服务持有写入锁。
 - **桌面管理操作**在桥接层直接分派。项目和对话导航走 `desktop_workspace.py`，供应商走 `providers.py`，扩展和记忆管理走 `desktop_extensions.py`，工具目录和自动化面板走 `desktop_tools.py`。从工具目录发起的直接调用进入同一套工具执行和审批流程。到期计划由 `desktop_cron.py` 检查并提交执行。
 
