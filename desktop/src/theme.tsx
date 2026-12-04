@@ -28,7 +28,13 @@ export function ThemeSettings() {
   const {theme, setTheme} = useTheme();
   return <section className="theme-settings" aria-labelledby="theme-title">
     <h3 id="theme-title">外观主题</h3>
-    <div className="theme-options">
+    <div className="theme-options" onKeyDown={event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const index = (themes.indexOf(theme) + (event.key === 'ArrowRight' ? 1 : 2)) % themes.length;
+      setTheme(themes[index]);
+      event.currentTarget.querySelectorAll('button')[index]?.focus();
+    }}>
       {themes.map(value => <button key={value} type="button" aria-pressed={theme === value}
         onClick={() => setTheme(value)}>{labels[value]}</button>)}
     </div>

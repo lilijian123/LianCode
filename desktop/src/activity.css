@@ -1,9 +1,9 @@
 .activity-card {
   min-width: 0;
   margin-bottom: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: var(--paper);
+  background: var(--bg-raised);
 }
 
 .activity-card-row {
@@ -28,7 +28,7 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
   height: 28px;
   border-radius: 7px;
   color: var(--accent);
-  background: var(--accent-soft);
+  background: var(--bg-active);
 }
 
 .activity-name, .review-file small {
@@ -52,7 +52,7 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
   font-size: 11px;
   line-height: 1.35;
   white-space: nowrap;
-  background: var(--surface);
+  background: var(--bg-surface);
 }
 
 /* Semantic tint pairs work with the theme's foreground contrast. */
@@ -62,7 +62,7 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
 [data-status="edited"], [data-status="running"] {--activity-tone: var(--accent);}
 .activity-glyph[data-status], .activity-status[data-status] {
   color: var(--activity-tone, var(--muted));
-  background: color-mix(in srgb, var(--activity-tone, var(--muted)) 11%, var(--paper));
+  background: color-mix(in srgb, var(--activity-tone, var(--muted)) 11%, var(--bg-raised));
 }
 
 .activity-raw {
@@ -70,9 +70,9 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
   max-height: 275px;
   overflow: auto;
   padding: 9px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-subtle);
   border-radius: 6px;
-  background: var(--surface);
+  background: var(--bg-surface);
   color: var(--text);
   line-height: 1.55;
   tab-size: 4;
@@ -87,9 +87,9 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
 .live-tool-output {
   margin-bottom: 8px;
   min-width: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-subtle);
   border-radius: 8px;
-  background: var(--paper);
+  background: var(--bg-raised);
 }
 .live-tool-output header {
   display: flex;
@@ -124,15 +124,15 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
 .review-counts > span {color: var(--activity-tone);}
 .inspector-body h2 > small {margin-inline-start: auto; color: var(--faint); font-weight: 500;}
 .activity-empty {padding: 8px 0; overflow-wrap: anywhere;}
-.review-command {display: block; margin: 0 8px 3px; padding: 6px 8px; border-radius: 5px; background: var(--surface); white-space: pre-wrap; overflow-wrap: anywhere;}
+.review-command {display: block; margin: 0 8px 3px; padding: 6px 8px; border-radius: 5px; background: var(--bg-surface); white-space: pre-wrap; overflow-wrap: anywhere;}
 .inspector-body .review-check-path {margin: 4px 8px 6px; color: var(--faint); font-size: 11px; overflow-wrap: anywhere;}
 
 .review-diff {
   max-height: 380px;
   overflow: auto;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--border-subtle);
   border-radius: 0 0 10px 10px;
-  background: var(--paper);
+  background: var(--bg-raised);
 }
 
 .review-diff table {
@@ -148,14 +148,14 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
   width: 1%;
   text-align: right;
   color: var(--faint);
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--border-subtle);
   padding-inline: 6px;
   user-select: none;
 }
 .review-diff td:nth-child(3) {width: 1%; user-select: none;}
-.review-diff [data-kind="addition"] {color: var(--success); background: color-mix(in srgb, var(--success) 11%, var(--paper));}
-.review-diff [data-kind="deletion"] {color: var(--alert); background: color-mix(in srgb, var(--alert) 10%, var(--paper));}
-.review-diff [data-kind="hunk"] {color: var(--accent); background: var(--accent-soft);}
+.review-diff [data-kind="addition"] {color: var(--success); background: color-mix(in srgb, var(--success) 11%, var(--bg-raised));}
+.review-diff [data-kind="deletion"] {color: var(--alert); background: color-mix(in srgb, var(--alert) 10%, var(--bg-raised));}
+.review-diff [data-kind="hunk"] {color: var(--accent); background: var(--bg-active);}
 .review-diff [data-kind="note"] {color: var(--muted); font-style: italic;}
 .review-diff td[colspan] {padding-inline: 9px;}
 
@@ -164,7 +164,7 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
   position: relative;
   min-width: 0;
   padding: 0 0 11px 11px;
-  border-left: 1px solid var(--strong-line);
+  border-left: 1px solid var(--border-strong);
 }
 .activity-timeline > li:last-child {border-color: transparent;}
 .activity-timeline > li::before {
@@ -175,8 +175,8 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--activity-tone, var(--strong-line));
-  box-shadow: 0 0 0 2px var(--surface);
+  background: var(--activity-tone, var(--border-strong));
+  box-shadow: 0 0 0 2px var(--bg-surface);
 }
 .activity-timeline .activity-card {margin-bottom: 0;}
 .activity-timeline article {padding: 3px 0 0; min-width: 0; overflow-wrap: anywhere;}
@@ -185,3 +185,8 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
 .inspector-body .activity-event-detail, .inspector-body .activity-event-meta {margin: 3px 0 0 20px; color: var(--muted);}
 .inspector-body .activity-event-meta {font-size: 11px; color: var(--faint);}
 .activity-event-detail {white-space: pre-wrap;}
+.turn-tools {display: grid; gap: 4px; margin: 4px 0 8px; justify-items: start;}
+.tool-pill {width: fit-content; max-width: 100%; margin: 0; border-radius: 6px; background: var(--bg-surface);}
+.tool-pill .activity-card-row {padding: 2px 5px; min-height: 24px; gap: 5px;}
+.tool-pill .activity-status {background: none; padding: 0; color: var(--activity-tone, var(--muted));}
+.tool-pill[open] {width: 100%;}

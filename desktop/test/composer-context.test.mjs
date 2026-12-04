@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {approvalRejection, attachmentKind, mentionAt, mentionKey, replaceMention} from '../src/composer-context.ts';
+import {approvalDiffExcerpt, approvalRejection, attachmentKind, mentionAt, mentionKey, replaceMention} from '../src/composer-context.ts';
 import {mergeSessionFrame} from '../src/session.ts';
 
 test('navigates mention options with arrows and inserts the selected reference on Enter', () => {
@@ -39,4 +39,13 @@ test('rejecting with feedback sends a single denial and keeps the session runnin
   assert.equal(after.snapshot.approval, null);
   assert.equal(after.snapshot.active, true);
   assert.equal(after.events.at(-1).data.feedback, '先缩小影响范围');
+});
+
+test('keeps the first edited lines visible in the approval excerpt', () => {
+  const lines = ['--- a/a', '+++ b/a', '@@ -1,4 +1,4 @@', ' one', ' two', ' three', '-old', '+new', ' more'];
+  const excerpt = approvalDiffExcerpt(lines);
+  assert.ok(excerpt.includes('-old'));
+  assert.ok(excerpt.includes('+new'));
+  assert.ok(excerpt.length <= 6);
+  assert.deepEqual(approvalDiffExcerpt(['内容相同']), ['内容相同']);
 });

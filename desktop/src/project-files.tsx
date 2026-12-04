@@ -1,3 +1,4 @@
+import {DropdownMenu} from './overlays';
 import {useEffect, useMemo, useState} from 'react';
 import {ChevronDown, ChevronRight, File, Folder, RefreshCw, X} from 'lucide-react';
 import {parseReview} from './activity-data';
@@ -90,11 +91,11 @@ export function ProjectFiles({project, request, changes, revision, open}: {proje
   }
 
   return <section className="project-files" aria-label="项目文件树">
-    <header><h2>项目文件树</h2><button type="button" title="刷新文件树" aria-label="刷新文件树" className="icon-button"
+    <header><h2>文件</h2><button type="button" title="刷新文件树" aria-label="刷新文件树" className="icon-button"
       onClick={() => setRefresh(value => value + 1)}><RefreshCw size={15}/></button></header>
     {error && <p className="feedback" role="alert">{error}</p>}
-    {loading && !files.length && <p className="muted" role="status">正在读取项目文件…</p>}
-    {!loading && !error && !tree.files.length && !tree.dirs.size && <p className="muted">项目中暂无文件。</p>}
+    {loading && !files.length && <p className="muted" role="status">读取中</p>}
+    {!loading && !error && !tree.files.length && !tree.dirs.size && <p className="muted">暂无文件</p>}
     {branch(tree)}
   </section>;
 }
@@ -109,16 +110,17 @@ export function FilePreviewDialog({file, agent, open, close}: {file: FilePreview
     <header className="modal-header"><h2 id="project-file-title">{file.path}</h2>
       <button type="button" className="icon-button" aria-label="关闭工作区文件" onClick={close}><X size={18}/></button>
     </header>
-    {file.deleted && <p className="muted">文件已删除，以下为删除前内容。</p>}
-    {file.truncated && <p className="muted">仅显示文件开头 60,000 个字符。</p>}
     <div className="file-preview-actions">
-      {!file.deleted && open && ([['code', '在 VS Code 中打开'], ['default', '在默认编辑器中打开']] as const).map(([editor, label]) =>
-        <button key={editor} type="button" className="secondary-button" onClick={() => {
-          setError('');
-          void open(editor).catch(error => setError(error instanceof Error ? error.message : String(error)));
-        }}>{label}</button>)}
+      {file.deleted && <small title="显示删除前内容">已删除</small>}
+      {file.truncated && <small title="仅显示文件开头 60,000 个字符">已截断</small>}
+      {!file.deleted && open && <DropdownMenu label="打开方式" trigger="打开方式"
+        items={([['code', '在 VS Code 中打开'], ['default', '在默认编辑器中打开']] as const).map(([editor, label]) =>
+          ({value: editor, label, icon: <File size={15}/>, run: () => {
+            setError('');
+            void open(editor).catch(error => setError(error instanceof Error ? error.message : String(error)));
+          }}))}/>}
       {(file.diff || agent?.lines.length) ? <button type="button" className="secondary-button" aria-pressed={showDiff}
-        onClick={() => setShowDiff(value => !value)}>{showDiff ? '查看文件' : '查看差异'}</button> : null}
+        onClick={() => setShowDiff(value => !value)}>{showDiff ? '代码' : '差异'}</button> : null}
     </div>
     {error && <p className="feedback" role="alert">{error}</p>}
     {showDiff ? <pre tabIndex={0} aria-label="文件差异">{(file.diff ? file.diff.trimEnd().split('\n') :

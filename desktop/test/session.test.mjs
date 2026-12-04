@@ -1,6 +1,25 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+
 import { buildConversation, commandHints, mergeSessionFrame } from '../src/session.ts';
+
+test('keeps reused tool IDs, arguments and live output with their own turn', () => {
+  const messages = [{role: 'user', content: 'first'}, {role: 'user', content: 'next'}];
+  const events = [
+    {kind: 'run_started', data: {run: 1}},
+    {kind: 'tool_started', run: 1, data: {id: 'same', name: 'read_file', arguments: {path: 'first.py'}}},
+    {kind: 'tool_finished', run: 1, data: {id: 'same', name: 'read_file', status: 'completed', duration_ms: 42}},
+    {kind: 'run_started', data: {run: 2}},
+    {kind: 'tool_started', run: 2, data: {id: 'same', name: 'run_tests', arguments: {command: 'npm test'}}},
+    {kind: 'tool_output', run: 2, data: {id: 'same', text: 'testing…'}},
+  ].map((event, index) => ({...event, seq: index + 1}));
+  const [first, next] = buildConversation(messages, events, true);
+  assert.equal(first.tools.length, 1);
+  assert.equal(first.tools[0].arguments.path, 'first.py');
+  assert.equal(first.tools[0].duration, 42);
+  assert.equal(next.tools.length, 1);
+  assert.equal(next.tools[0].stream, 'testing…');
+});
 
 test('associates saved thinking and a live continuation with one turn and keeps branch anchors', () => {
   const messages = [

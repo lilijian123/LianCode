@@ -1,11 +1,17 @@
 import {useState} from 'react';
-import {FolderOpen, ShieldAlert} from 'lucide-react';
-import {approvalRejection} from './composer-context';
+import {ChevronDown, FolderOpen, ShieldAlert} from 'lucide-react';
+import {DropdownMenu} from './overlays';
+import {Help} from './compact-controls';
+import {approvalDiffExcerpt, approvalRejection} from './composer-context';
 import type {Approval} from './session';
 
 function ApprovalPreview({approval}: {approval: Approval}) {
   const [title, target, ...details] = approval.description.split(/\r?\n/);
   const {preview} = approval;
+  const lines = preview?.kind === 'diff' ? preview.diff.split('\n') : details;
+  const renderLines = (values: string[]) => values.map((line, index) =>
+    <div key={index} className={line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---') ? 'hunk'
+      : line.startsWith('+') ? 'addition' : line.startsWith('-') ? 'deletion' : undefined}>{line || '\u00a0'}</div>);
   return <div className="approval-preview">
     <strong>{title}</strong>
     {(preview?.target || target) && <div className="approval-target">
@@ -14,13 +20,13 @@ function ApprovalPreview({approval}: {approval: Approval}) {
     {preview?.kind === 'command' ? <>
       <pre className="approval-command" aria-label="完整命令"><code>{preview.command}</code></pre>
       <p className="approval-risk"><ShieldAlert size={15}/>{preview.risk}</p>
-      {preview.detail && <pre className="approval-command">{preview.detail}</pre>}
-    </> : (preview?.diff || details.length > 0) && <div className="approval-preview-lines"
-      aria-label={preview ? '文件差异' : '操作预览'}>
-      {(preview ? preview.diff.split('\n') : details).map((line, index) =>
-        <div key={index} className={line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---') ? 'hunk'
-          : line.startsWith('+') ? 'addition' : line.startsWith('-') ? 'deletion' : undefined}>{line || '\u00a0'}</div>)}
-    </div>}
+      {preview.detail && <Help label="风险依据"><pre>{preview.detail}</pre></Help>}
+    </> : lines.length > 0 && <>
+      <div className="approval-preview-lines" aria-label={preview ? '文件差异片段' : '操作预览'}>{renderLines(approvalDiffExcerpt(lines))}</div>
+      {lines.length > 6 && <details><summary>更多差异</summary>
+        <div className="approval-preview-lines" aria-label="差异预览">{renderLines(lines)}</div>
+      </details>}
+    </>}
   </div>;
 }
 
@@ -33,21 +39,27 @@ export function ApprovalCard({approval, busy, respond}: {
   return <section className="approval" aria-label="权限审批">
     <div className="approval-heading"><ShieldAlert size={18}/> 权限审批</div>
     <ApprovalPreview approval={approval}/>
-    {feedback !== null && <form className="approval-feedback" onSubmit={event => {
+    {feedback !== null && <form className="approval-feedback" onKeyDown={event => {
+      if (event.key !== 'Escape' || event.nativeEvent.isComposing || busy) return;
+      event.preventDefault();
+      setFeedback(null);
+      event.currentTarget.parentElement?.querySelector<HTMLElement>('button[aria-label="拒绝选项"]')?.focus();
+    }} onSubmit={event => {
       event.preventDefault();
       if (decision && !busy) void respond(decision);
     }}>
-      <input aria-label="修改意见" autoFocus maxLength={500} placeholder="一句话说明希望 Agent 如何修改"
+      <input aria-label="修改意见" autoFocus maxLength={500} placeholder="修改意见"
         value={feedback} disabled={busy} onChange={event => setFeedback(event.target.value)}/>
-      <button type="submit" className="secondary-button" disabled={!decision || busy}>发送拒绝意见</button>
+      <button type="submit" className="secondary-button" disabled={!decision || busy}>发送</button>
+      <button type="button" className="secondary-button" disabled={busy} onClick={() => setFeedback(null)}>取消</button>
     </form>}
     <div className="approval-actions">
       <button className="secondary-button" disabled={busy} onClick={() => void respond({...base, allow: false})}>拒绝</button>
-      <button className="secondary-button" disabled={busy} aria-expanded={feedback !== null}
-        onClick={() => setFeedback(value => value === null ? '' : null)}>拒绝并给出修改意见</button>
+      <DropdownMenu label="拒绝选项" trigger={<ChevronDown size={14}/>} side="up" disabled={busy}
+        items={[{value: 'feedback', label: '拒绝并反馈', run: () => setFeedback('')}]} />
       {approval.can_reuse && <button className="secondary-button" disabled={busy}
-        onClick={() => void respond({...base, allow: true, reuse: true})}>{approval.reuse_label ?? '本轮允许同一操作'}</button>}
-      <button className="primary-button" disabled={busy} onClick={() => void respond({...base, allow: true})}>仅本次允许</button>
+        title={approval.reuse_label} onClick={() => void respond({...base, allow: true, reuse: true})}>本轮同类</button>}
+      <button className="primary-button" disabled={busy} onClick={() => void respond({...base, allow: true})}>批准</button>
     </div>
   </section>;
 }

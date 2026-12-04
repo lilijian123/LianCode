@@ -1,3 +1,5 @@
+import {SelectMenu} from './overlays';
+import {EditValue, Help} from './compact-controls';
 import {useEffect, useState} from 'react';
 import {X} from 'lucide-react';
 import type {WorkbenchRequest} from './onboarding';
@@ -83,22 +85,21 @@ export function WorkbenchPreferences({page, task, request, close}: {
       <button type="button" className="icon-button" aria-label="关闭设置" onClick={close}><X size={18}/></button></header>
     <fieldset disabled={!ready || busy}>
       {page === 'search' ? <>
-        <label>SearXNG 地址<input type="url" value={endpoint} placeholder="http://127.0.0.1:8080"
-          onChange={event => setEndpoint(event.target.value)}/></label>
-        <p className="muted">请在服务端启用 JSON 输出。留空时读取 LIANCODE_SEARXNG_URL。</p>
-        {effective && <p className="muted">当前使用 <code>{effective}</code></p>}
+        <EditValue label="SearXNG 地址" value={endpoint || effective}><input type="url" value={endpoint} placeholder="http://127.0.0.1:8080"
+          onChange={event => setEndpoint(event.target.value)}/></EditValue>
+        <Help label="搜索配置说明">启用 SearXNG 的 JSON 输出。留空时读取 LIANCODE_SEARXNG_URL。
+          {effective && <p>当前使用 <code>{effective}</code></p>}</Help>
       </> : <>
-        <label>适用范围<select value={scope} onChange={event => setScope(event.target.value)}>
-          <option value="defaults">所有会话的默认提醒</option>
-          {task !== null && <option value="task">当前会话</option>}
-        </select></label>
-        <label>累计费用提醒<input inputMode="decimal" placeholder="留空关闭" value={budget.cost}
-          onChange={event => change({cost: event.target.value})}/></label>
-        <label>币种<input required value={budget.currency} maxLength={3} placeholder="CNY"
-          onChange={event => change({currency: event.target.value.toUpperCase()})}/></label>
-        <label>主 Agent 请求轮次提醒<input type="number" min="0" max="100000" step="1" required value={budget.rounds}
-          onChange={event => change({rounds: event.target.valueAsNumber})}/></label>
-        <p className="muted">0 表示关闭轮次提醒。达到设定值时在输入区提示，任务可继续运行。</p>
+        <div className="select-field">适用范围<SelectMenu label="适用范围" value={scope}
+          options={[{value: 'defaults', label: '所有会话的默认提醒'}, ...(task === null ? [] : [{value: 'task', label: '当前会话'}])]}
+          onChange={setScope}/></div>
+        <EditValue label="累计费用" value={budget.cost ? `${budget.cost} ${budget.currency}` : '关闭'}><input inputMode="decimal" placeholder="留空关闭" value={budget.cost}
+          onChange={event => change({cost: event.target.value})}/></EditValue>
+        <EditValue label="币种" value={budget.currency}><input required value={budget.currency} maxLength={3} placeholder="CNY"
+          onChange={event => change({currency: event.target.value.toUpperCase()})}/></EditValue>
+        <EditValue label="请求轮次" value={budget.rounds || '关闭'}><input type="number" min="0" max="100000" step="1" required value={budget.rounds}
+          onChange={event => change({rounds: event.target.valueAsNumber})}/></EditValue>
+        <Help label="阈值说明">轮次填 0 或费用留空可关闭提醒。达到阈值后任务继续运行。</Help>
       </>}
     </fieldset>
     {message && <p className="feedback" role="status">{message}</p>}

@@ -1,3 +1,5 @@
+import type {ToolCall} from './activity-data';
+
 export type Task = {id: number; project: string; title: string};
 export type ProjectSource = {kind: 'git' | 'local'; value: string};
 export type ProjectDetails = {name: string; path: string; sources: ProjectSource[]};
@@ -67,7 +69,7 @@ export function commandHints(extensions: CommandExtensions, query: string) {
   ];
   return commands.filter(item => item.input.toLowerCase().startsWith(query.toLowerCase()));
 }
-type Tool = {id: string | number; name: string; status: string; source?: string; output?: string; duration?: number};
+type Tool = ToolCall & {id: string | number};
 type Turn = {prompt: string; answer: string; tools: Tool[]; live: string; direct?: boolean; model?: string;
   checkpoint?: number; fallback?: boolean; userId?: number; replyId?: number; steering?: string[];
   thinking?: string; thinkingMs?: number; thinkingLive?: boolean};
@@ -101,7 +103,7 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
 
   let index = -1;
   let pendingRun = false;
-  const calls = new Map<string | number, Tool>();
+  const calls = new Map<string, Tool>();
   const runTurns = new Map<number, number>();
   const rolledBack = new Set<number>();
   const reasoning = new Map<Turn, {text: string; complete: number; current: number; running: boolean}>();
@@ -113,7 +115,7 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
     }
     if (event.kind === 'rollback_applied') rolledBack.add((event.data as {run: number}).run);
   }
-  for (const {seq, kind, data} of events) {
+  for (const {seq, kind, data, run} of events) {
     if (kind === 'transport_submitted') {
       index++;
       pendingRun = true;
@@ -126,7 +128,8 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
       if (pendingRun) index--;
       pendingRun = false;
     }
-    const turn = turns[index];
+    const owner = run == null ? index : runTurns.get(run) ?? index;
+    const turn = turns[owner];
     if (!turn) continue;
     if (kind === 'run_started') {
       const started = data as {direct_tool?: string; model?: string} | null;
@@ -156,16 +159,22 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
       reasoning.set(turn, view);
     } else if (kind === 'text' && !turn.direct) {
       turn.live += data as string;
+    } else if (kind === 'tool_output') {
+      const {id, text} = data as {id: string; text: string};
+      const tool = calls.get(`${owner}:${id}`);
+      if (tool) tool.stream = (tool.stream ?? '') + text;
     } else if (kind === 'tool_started' || kind === 'tool_finished') {
-      const record = data as {id?: string; call_id?: string; name: string; status?: string; source?: string; output?: string; duration_ms?: number};
+      const record = data as Partial<ToolCall> & {id?: string; call_id?: string; name: string; duration_ms?: number};
       const id = record.id ?? record.call_id ?? seq;
-      const existing = calls.get(id);
+      const key = `${owner}:${id}`;
+      const existing = calls.get(key);
       const report = {id, name: record.name, status: record.status ?? 'running', source: record.source ?? existing?.source,
-        output: record.output, duration: record.duration_ms};
+        arguments: record.arguments ?? existing?.arguments, output: record.output ?? existing?.output,
+        duration: record.duration_ms ?? existing?.duration};
       if (existing) {
         Object.assign(existing, report);
       } else {
-        calls.set(id, report);
+        calls.set(key, report);
         turn.tools.push(report);
       }
     }

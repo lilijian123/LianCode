@@ -1,3 +1,4 @@
+import {SelectMenu} from './overlays';
 import {useState} from 'react';
 import {Check, FolderOpen, MessageCircle} from 'lucide-react';
 import {providerPresets} from './provider-data';
@@ -67,29 +68,30 @@ export function Onboarding({request, modelReady, projectReady, refresh, pick, fr
   }
 
   return <section className="welcome onboarding" aria-label="首次启动引导">
-    <h1>开始使用 LianCode</h1>
+    <h1>首次设置</h1>
     <ol>
       <li data-current={!modelReady}><span>{modelReady ? <Check size={14}/> : '1'}</span>连接模型</li>
-      <li data-current={modelReady && !projectReady}><span>{projectReady ? <Check size={14}/> : '2'}</span>选择工作区</li>
+      <li data-current={modelReady && !projectReady}><span>{projectReady ? <Check size={14}/> : '2'}</span>工作区</li>
     </ol>
     {!modelReady ? <form className="onboarding-form" onSubmit={event => {event.preventDefault(); void connect();}}>
       <fieldset disabled={busy}>
-        <label>供应商预设<select value={preset} onChange={event => {
-          setPreset(event.target.value);
-          setEndpoint(providerPresets.find(item => item.preset === event.target.value)!.endpoint);
-          setSecret('');
-          setModel('');
-          setDiagnostic(null);
-          setMessage('');
-        }}>
-          {providerPresets.map(item => <option key={item.preset} value={item.preset}>
-            {item.name}{item.protocol === 'anthropic' ? ' · Claude 兼容' : ''}</option>)}
-        </select></label>
-        <label>API 地址<input type="url" required value={endpoint} onChange={event => setEndpoint(event.target.value)}/></label>
+        <div className="select-field">供应商预设<SelectMenu label="供应商预设" value={preset}
+          options={providerPresets.map(item => ({value: item.preset, label: item.name,
+            detail: item.protocol === 'anthropic' ? 'Claude 兼容' : 'OpenAI 兼容'}))}
+          onChange={value => {
+            setPreset(value);
+            setEndpoint(providerPresets.find(item => item.preset === value)!.endpoint);
+            setSecret('');
+            setModel('');
+            setDiagnostic(null);
+            setMessage('');
+          }}/></div>
         <label>API Key<input type="password" autoComplete="off" required value={secret}
           onChange={event => setSecret(event.target.value)}/></label>
-        <label>模型 ID<input value={model} placeholder="可选，留空时从供应商获取"
-          onChange={event => setModel(event.target.value)}/></label>
+        <details className="advanced"><summary>连接选项</summary>
+          <label>API 地址<input type="url" value={endpoint} onChange={event => setEndpoint(event.target.value)}/></label>
+          <label>模型 ID<input value={model} placeholder="自动获取" onChange={event => setModel(event.target.value)}/></label>
+        </details>
       </fieldset>
       {diagnostic && <div className="onboarding-diagnostics" role="status">
         <span>DNS {diagnostic.dns_ms === null ? '—' : `${diagnostic.dns_ms} ms`}</span>

@@ -1,3 +1,5 @@
+import {SelectMenu} from './overlays';
+import {EditValue} from './compact-controls';
 import {useState} from 'react';
 import {FolderOpen, Plus, Trash2, X} from 'lucide-react';
 import type {ProjectDetails} from './session';
@@ -32,10 +34,11 @@ export function WorkspaceEditor({initial, create, pick, save, close}: {
         <button className="icon-button" type="button" aria-label="关闭项目详情" onClick={close} disabled={busy}><X size={19}/></button>
       </header>
       <fieldset disabled={busy}>
-        <label>项目名称<input autoFocus required value={draft.name} onChange={event => setDraft({...draft, name: event.target.value})}/></label>
+        <EditValue label="项目名称" value={draft.name} required><input required value={draft.name} onChange={event => setDraft({...draft, name: event.target.value})}/></EditValue>
         <div className="workspace-path">
-          <label>项目路径<input required readOnly={!create} placeholder="D:\\code\\project" value={draft.path}
-            onChange={event => setDraft({...draft, path: event.target.value})}/></label>
+          {create ? <EditValue label="路径" value={draft.path} required><input required placeholder="D:\\code\\project" value={draft.path}
+            onChange={event => setDraft({...draft, path: event.target.value})}/></EditValue>
+            : <div className="setting-value"><span>路径</span><strong title={draft.path}>{draft.path}</strong></div>}
           {create && <button className="secondary-button" type="button" onClick={async () => {
             try {
               const path = await pick();
@@ -48,15 +51,13 @@ export function WorkspaceEditor({initial, create, pick, save, close}: {
         {!create && <section className="workspace-sources" aria-label="项目源">
           <header><h3>项目源</h3><button className="secondary-button" type="button"
             onClick={() => setDraft({...draft, sources: [...draft.sources, {kind: 'local', value: ''}]})}><Plus size={15}/> 添加源</button></header>
-          {!draft.sources.length && <p className="muted">当前仅使用主项目目录。</p>}
           {draft.sources.map((source, index) => <div className="workspace-source" key={index}>
-            <select aria-label={`来源 ${index + 1} 类型`} value={source.kind} onChange={event =>
-              updateSource(index, {...source, kind: event.currentTarget.value as 'local' | 'git'})}>
-              <option value="local">本地目录</option><option value="git">Git 仓库 URL</option>
-            </select>
-            <input aria-label={`来源 ${index + 1} 地址`} required value={source.value}
+            <SelectMenu label={`来源 ${index + 1} 类型`} value={source.kind}
+              options={[{value: 'local', label: '本地目录'}, {value: 'git', label: 'Git 仓库 URL'}]}
+              onChange={value => updateSource(index, {...source, kind: value as 'local' | 'git'})}/>
+            <EditValue label={`来源 ${index + 1}`} value={source.value} required><input aria-label={`来源 ${index + 1} 地址`} required value={source.value}
               placeholder={source.kind === 'git' ? 'https://git.example.com/repo.git' : 'D:\\code\\shared'}
-              onChange={event => updateSource(index, {...source, value: event.currentTarget.value})}/>
+              onChange={event => updateSource(index, {...source, value: event.currentTarget.value})}/></EditValue>
             <button type="button" className="icon-button" aria-label={`移除来源 ${index + 1}`}
               onClick={() => setDraft({...draft, sources: draft.sources.filter((_, offset) => offset !== index)})}><Trash2 size={15}/></button>
           </div>)}

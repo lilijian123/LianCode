@@ -3,6 +3,8 @@ import type { FormEvent, ReactNode } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { toolStatus } from './panels';
 import { ToolCallCard } from './activity';
+import {SelectMenu} from './overlays';
+import {EditAction, Help, SearchToggle} from './compact-controls';
 import type { SessionEvent } from './session';
 import './tools.css';
 
@@ -29,7 +31,7 @@ type Automation = {
   workflow_runs: {run_id: string; workflow: string; status: string; error?: string; result?: unknown}[];
 };
 
-const titles: Record<View, string> = {catalog: '工具目录', results: '工具结果', automation: '任务与自动化'};
+const titles: Record<View, string> = {catalog: '工具目录', results: '工具结果', automation: '自动化'};
 const tabs = {
   todos: '待办', tasks: '项目任务', jobs: '后台任务', schedules: '计划', teams: '队友',
   approvals: '计划审批', worktrees: '工作树', workflow_runs: '工作流', goal: '目标',
@@ -135,7 +137,8 @@ export function ToolsPanel({view, project, task, model, active, events, request,
       {error && <p className="tools-error" role="alert">{error}</p>}
       {view === 'catalog' && <div className="tools-layout">
         <div>
-          <input type="search" aria-label="搜索工具" placeholder="搜索工具" value={query} onChange={event => setQuery(event.target.value)}/>
+          <SearchToggle label="搜索工具" onClose={() => setQuery('')}><input autoFocus type="search" aria-label="搜索工具"
+            placeholder="搜索工具" value={query} onChange={event => setQuery(event.target.value)}/></SearchToggle>
           <div className="tools-list" aria-label="工具列表">
             {tools.filter(row => (row.name + row.source + row.description).toLowerCase().includes(query.toLowerCase())).map(row =>
               <button key={row.name} type="button" aria-pressed={row.name === selected} onClick={() => selectTool(row)}>
@@ -143,34 +146,32 @@ export function ToolsPanel({view, project, task, model, active, events, request,
               </button>)}
           </div>
         </div>
-        {tool ? <form className="tools-form" onSubmit={invokeTool}>
-          <h3>{tool.name}</h3>
-          <p>{tool.description}</p>
-          <p className="muted">{tool.source} · {tool.approval ? '逐次审批' : '按项目规则'}</p>
-          <label className="tools-checkbox"><input type="checkbox" checked={tool.enabled} disabled={working}
+        {tool ? <section className="tools-form">
+          <header className="compact-panel-row"><h3>{tool.name}</h3><small>{tool.source} · {tool.approval ? '逐次审批' : '按规则'}</small>
+            <Help label="工具说明">{tool.description}</Help></header>
+          <label className="tools-checkbox"><input type="checkbox" role="switch" checked={tool.enabled} disabled={working}
             onChange={event => void updateTool({enabled: event.target.checked})}/>启用此工具</label>
-          <label>项目权限
-            <select value={tool.permission} disabled={!project || working}
-              onChange={event => void updateTool({permission: event.target.value})}>
-              <option value="">默认</option>
-              <option value={remote ? 'allow' : 'ask'}>{remote ? '允许并每次询问' : '每次询问'}</option>
-              <option value="deny">拒绝</option>
-            </select>
-          </label>
+          <div className="select-field">项目权限<SelectMenu label="项目权限" value={tool.permission}
+            disabled={!project || working} onChange={permission => void updateTool({permission})}
+            options={[{value: '', label: '默认'}, {value: remote ? 'allow' : 'ask',
+              label: remote ? '允许并每次询问' : '每次询问'}, {value: 'deny', label: '拒绝'}]}/></div>
           <details className="detail"><summary>参数定义</summary><pre className="tools-output">{JSON.stringify(tool.parameters, null, 2)}</pre></details>
-          <label>调用参数 JSON<textarea rows={5} value={args} onChange={event => setArgs(event.target.value)}/></label>
-          <div className="tools-actions">
-            <button className="primary-button" disabled={working || active || task === null || !model || !tool.enabled
-              || (remote ? tool.permission !== 'allow' : tool.permission === 'deny')}>在当前对话调用</button>
-            {(task === null || !model) && <span className="muted">请选择对话和模型连接</span>}
-          </div>
-        </form> : <p className="muted">选择工具查看参数与权限。</p>}
+          <EditAction label="调用工具">
+            <form className="tools-form" onSubmit={invokeTool}>
+              <label>参数 JSON<textarea autoFocus rows={5} value={args} onChange={event => setArgs(event.target.value)}/></label>
+              <div className="tools-actions"><button className="primary-button" disabled={working || active || task === null || !model || !tool.enabled
+                || (remote ? tool.permission !== 'allow' : tool.permission === 'deny')}>调用</button>
+                {(task === null || !model) && <span className="muted">选择对话和模型</span>}</div>
+            </form>
+          </EditAction>
+        </section> : <p className="muted">选择工具</p>}
       </div>}
       {view === 'results' && (results.length
         ? <div className="tools-records">{results.map(event => {
           const result = event.data as ToolResult;
-          return <ToolCallCard key={event.seq} tool={{name: result.name, status: result.status,
-            source: result.source, duration: result.duration_ms, output: result.output}} />;
+          return <ToolCallCard compact key={event.seq} tool={{name: result.name, status: result.status,
+            source: result.source, duration: result.duration_ms, output: result.output,
+            arguments: (event.data as {arguments?: Record<string, unknown>}).arguments}} />;
         })}</div> : <p className="muted">当前对话还没有工具执行结果。</p>)}
       {view === 'automation' && (task === null ? <p className="muted">请选择一个对话。</p> : automation &&
         <AutomationPanel data={automation} model={model} working={working} active={active}
@@ -204,7 +205,7 @@ function AutomationPanel({data, model, working, active, action, submit}: {
   function record(key: string | number, title: string, status?: string, details?: ReactNode, actions?: ReactNode) {
     return <article className="tools-record" key={key}>
       <header><strong>{title}</strong>{status && <small>{stateLabel(status)}</small>}</header>
-      {details && <div className="tools-record-detail">{details}</div>}
+      {details && <details className="tools-record-detail"><summary>详情</summary>{details}</details>}
       {actions && <div className="tools-actions">{actions}</div>}
     </article>;
   }
@@ -216,10 +217,10 @@ function AutomationPanel({data, model, working, active, action, submit}: {
     <div className="tools-records">
       {Array.isArray(data[tab]) && data[tab].length === 0 && <p className="muted">暂无记录。</p>}
       {tab === 'todos' && <>
-        <form className="tools-inline" onSubmit={form(values => action('todo_add', {content: values.get('content')}), true)}>
+        <EditAction label="添加待办" disabled={working}><form className="tools-inline" onSubmit={form(values => action('todo_add', {content: values.get('content')}), true)}>
           <input name="content" aria-label="待办内容" placeholder="待办内容" required/>
-          <button className="primary-button" disabled={working}>添加待办</button>
-        </form>
+          <button className="primary-button" disabled={working}>添加</button>
+        </form></EditAction>
         {data.todos.map(({content, status}, index) => record(index, content, status, null, <>
           {button('进行中', () => action('todo_status', {index, content, status: 'in_progress'}), working || status === 'in_progress')}
           {button('完成', () => action('todo_status', {index, content, status: 'completed'}), working || status === 'completed')}
@@ -227,39 +228,38 @@ function AutomationPanel({data, model, working, active, action, submit}: {
         </>))}
       </>}
       {tab === 'tasks' && <>
-        <form className="tools-form" onSubmit={form(values => action('task_create', Object.fromEntries(values)), true)}>
+        <EditAction label="新建任务" disabled={working}><form className="tools-form" onSubmit={form(values => action('task_create', Object.fromEntries(values)), true)}>
           <label>标题<input name="subject" required/></label>
           <label>说明<textarea name="description" rows={2}/></label>
-          <div><button className="primary-button" disabled={working}>新建项目任务</button></div>
-        </form>
+          <div><button className="primary-button" disabled={working}>新建</button></div>
+        </form></EditAction>
         {data.tasks.map(row => record(row.id, row.subject, row.status, <>
           {row.description && <p>{row.description}</p>}
           {row.owner && <p>负责人 · {row.owner}</p>}
           {!!row.waiting_for.length && <p>等待 · {row.waiting_for.map(taskTitle).join('、')}</p>}
         </>, <>
-          {row.status === 'pending' && data.tasks.length > 1 && <form className="tools-inline"
+          {row.status === 'pending' && data.tasks.length > 1 && <EditAction label="添加依赖" disabled={working}><form className="tools-inline"
             onSubmit={form(values => action('task_dependency', {key: row.id, dependency: values.get('dependency')}))}>
-            <select name="dependency" aria-label={`${row.subject}的前置任务`} required>
-              <option value="">选择前置任务</option>
-              {data.tasks.filter(other => other.id !== row.id).map(other => <option key={other.id} value={other.id}>{other.subject}</option>)}
-            </select>
-            <button className="secondary-button" disabled={working}>添加依赖</button>
-          </form>}
+            <SelectMenu name="dependency" label={`${row.subject}的前置任务`} required
+              options={[{value: '', label: '选择前置任务'},
+                ...data.tasks.filter(other => other.id !== row.id).map(other => ({value: other.id, label: other.subject}))]}/>
+            <button className="secondary-button" disabled={working}>添加</button>
+          </form></EditAction>}
           {row.status === 'pending' && button('领取', () => action('task_claim', {key: row.id}), working || !!row.waiting_for.length)}
           {row.status === 'in_progress' && button('完成', () => action('task_complete', {key: row.id}))}
         </>))}
       </>}
       {tab === 'jobs' && data.jobs.map(row => record(row.id, row.label, row.status, row.result))}
       {tab === 'schedules' && <>
-        <form className="tools-form" onSubmit={form(values => action('cron_create',
+        <EditAction label="新建计划" disabled={working}><form className="tools-form" onSubmit={form(values => action('cron_create',
           {...Object.fromEntries(values), model, one_shot: values.has('one_shot')}), true)}>
           <div className="tools-inline"><label>名称<input name="label" required/></label>
             <label>五字段 Cron（本地时间）<input name="expression" placeholder="0 8 * * *" required/></label></div>
           <label>到期执行内容<textarea name="payload" rows={3} required/></label>
-          <label className="tools-checkbox"><input type="checkbox" name="one_shot" defaultChecked/>只执行一次</label>
+          <label className="tools-checkbox"><input type="checkbox" role="switch" name="one_shot" defaultChecked/>只执行一次</label>
           <div className="tools-actions"><button className="primary-button" disabled={working || !model}>新建计划</button>
-            {!model && <span className="muted">请先选择模型连接</span>}</div>
-        </form>
+            {!model && <span className="muted">选择模型</span>}</div>
+        </form></EditAction>
         {data.schedules.map(row => record(row.id, row.label, row.status, <>
           <p>{row.expression} · {row.one_shot ? '一次' : '重复'} · 错过 {row.missed} 次</p>
           <p>{row.payload}</p>{row.detail && <p>{row.detail}</p>}
@@ -270,28 +270,28 @@ function AutomationPanel({data, model, working, active, action, submit}: {
           {data.goal.evaluations != null && <p>评估次数 · {data.goal.evaluations}</p>}{data.goal.reason && <p>{data.goal.reason}</p>}
         </>, data.goal.status !== 'inactive' && data.goal.status !== 'cleared' &&
           button('清除目标', () => action('goal_clear'), working || active))}
-        <form className="tools-form" onSubmit={form(values => submit('/goal\n' + values.get('condition')))}>
+        <EditAction label="设置目标" disabled={cannotRun}><form className="tools-form" onSubmit={form(values => submit('/goal\n' + values.get('condition')))}>
           <label>可验证的完成条件<textarea name="condition" rows={3} required/></label>
-          <div><button className="primary-button" disabled={cannotRun}>设置并执行</button></div>
-        </form>
+          <div><button className="primary-button" disabled={cannotRun}>执行</button></div>
+        </form></EditAction>
       </>}
       {tab === 'teams' && <>
-        <form className="tools-form" onSubmit={form(values => invoke('创建队友', 'team_spawn',
+        <EditAction label="创建队友" disabled={cannotRun}><form className="tools-form" onSubmit={form(values => invoke('创建队友', 'team_spawn',
           {name: values.get('name'), role: values.get('role'), require_plan: values.has('require_plan')}))}>
           <label>队友名称<input name="name" required/></label>
           <label>职责说明<textarea name="role" rows={2} required/></label>
-          <label className="tools-checkbox"><input type="checkbox" name="require_plan" defaultChecked/>要求计划审批</label>
-          <div><button className="primary-button" disabled={cannotRun}>创建队友</button></div>
-        </form>
+          <label className="tools-checkbox"><input type="checkbox" role="switch" name="require_plan" defaultChecked/>要求计划审批</label>
+          <div><button className="primary-button" disabled={cannotRun}>创建</button></div>
+        </form></EditAction>
         {data.teams.map(row => record(row.name, row.name, row.status, <>
           <p>{row.role} · {stateLabel(row.plan)}</p>
           {row.history.slice(-6).map(({detail}, index) => <p key={index}>{detail}</p>)}
         </>, <>
-          <form className="tools-inline" onSubmit={form(values => invoke(`发消息给 ${row.name}`, 'team_send',
+          <EditAction label="发消息" disabled={cannotRun}><form className="tools-inline" onSubmit={form(values => invoke(`发消息给 ${row.name}`, 'team_send',
             {recipient: row.name, text: values.get('text')}))}>
             <input name="text" aria-label={`发给 ${row.name} 的消息`} placeholder="消息内容" required/>
-            <button className="secondary-button" disabled={cannotRun}>发消息</button>
-          </form>
+            <button className="secondary-button" disabled={cannotRun}>发送</button>
+          </form></EditAction>
           {button('请求退出', () => invoke(`请求 ${row.name} 退出`, 'team_shutdown',
             {recipient: row.name, text: '请完成清理并退出'}), cannotRun || row.status === 'stopped')}
           {button('推进队友', () => invoke(`推进队友 · ${row.name}`, 'team_poll', {name: row.name}),
@@ -301,25 +301,26 @@ function AutomationPanel({data, model, working, active, action, submit}: {
       {tab === 'approvals' && data.approvals.map(row => record(row.id, row.sender, row.status, row.text, <>
         {button('批准计划', () => invoke(`批准 ${row.sender} 的计划`, 'team_plan_respond',
           {key: row.id, accept: true, reason: '用户批准'}), cannotRun)}
-        <form className="tools-inline" onSubmit={form(values => invoke(`拒绝 ${row.sender} 的计划`, 'team_plan_respond',
+        <EditAction label="拒绝计划" disabled={cannotRun}><form className="tools-inline" onSubmit={form(values => invoke(`拒绝 ${row.sender} 的计划`, 'team_plan_respond',
           {key: row.id, accept: false, reason: values.get('reason')}))}>
           <input name="reason" aria-label="拒绝原因" placeholder="拒绝原因"/>
-          <button className="secondary-button" disabled={cannotRun}>拒绝计划</button>
-        </form>
+          <button className="secondary-button" disabled={cannotRun}>拒绝</button>
+        </form></EditAction>
       </>))}
       {tab === 'worktrees' && data.worktrees.map(row => record(row.task, taskTitle(row.task), undefined, <>
         <p>{row.branch} · {row.path}</p>
       </>, button('清理工作树', () => invoke('清理任务工作树', 'worktree_remove', {task_id: row.task}), cannotRun)))}
       {tab === 'workflow_runs' && <>
-        <form className="tools-form" onSubmit={form(values => {
+        <EditAction label="运行工作流" disabled={cannotRun || !data.workflows.length}><form className="tools-form" onSubmit={form(values => {
           const name = String(values.get('name'));
           return invoke(`运行工作流 · ${name}`, 'workflow_run',
             {name, args: {[name === 'review-changes' ? 'changes' : 'input']: values.get('input')}});
         })}>
-          <label>工作流<select name="name">{data.workflows.map(name => <option key={name}>{name}</option>)}</select></label>
+          <div className="select-field">工作流<SelectMenu name="name" label="工作流" required
+            options={data.workflows.map(name => ({value: name, label: name}))}/></div>
           <label>输入材料<textarea name="input" rows={3}/></label>
-          <div><button className="primary-button" disabled={cannotRun || !data.workflows.length}>运行工作流</button></div>
-        </form>
+          <div><button className="primary-button" disabled={cannotRun || !data.workflows.length}>运行</button></div>
+        </form></EditAction>
         {data.workflow_runs.map(row => record(row.run_id, row.workflow, row.status,
           row.error || (row.result != null && JSON.stringify(row.result, null, 2)),
           button('恢复运行', () => invoke(`恢复工作流 · ${row.workflow}`, 'workflow_run',

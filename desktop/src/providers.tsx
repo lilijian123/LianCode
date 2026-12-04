@@ -1,9 +1,11 @@
-import {useEffect, useState} from 'react';
+import {Popover, SelectMenu} from './overlays';
+import {EditAction, EditValue, Help} from './compact-controls';
+import {useEffect, useRef, useState} from 'react';
 import {ArrowDown, ArrowUp, Check, Cloud, Eye, EyeOff, GripVertical, Pencil, Plus, Radio, Server, X} from 'lucide-react';
 import {mergeModels, moveModel, providerPresets} from './provider-data';
 import type {Provider, ProviderModel} from './provider-data';
 import {ThemeSettings} from './theme';
-import {CapabilitySettings, ModelMetadata} from './model-metadata';
+import {CapabilitySettings, ModelMetadata, PricingChoice} from './model-metadata';
 import './providers.css';
 
 type Request = <T extends object = object>(data: Record<string, unknown>) => Promise<{ok: true} & T>;
@@ -40,6 +42,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
   const [feedback, setFeedback] = useState('');
   const [diagnostic, setDiagnostic] = useState<Diagnostic | null>(null);
   const [testModel, setTestModel] = useState('');
+  const discoverTrigger = useRef<HTMLButtonElement>(null);
   const original = providers.find(item => item.id === draft?.id);
   const selectedModel = draft?.models.find(item => item.id === testModel) ?? draft?.models[0];
 
@@ -128,7 +131,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
   return <div className="modal-backdrop" onMouseDown={event => {if (event.target === event.currentTarget && !busy) close();}}>
     <section className="modal providers-modal" role="dialog" aria-modal="true" aria-labelledby="providers-title">
       <header className="modal-header">
-        <div><h2 id="providers-title">模型供应商</h2><p className="muted">管理模型、凭据和连接方式</p></div>
+        <div><h2 id="providers-title">模型供应商</h2></div>
         <button className="icon-button" onClick={close} aria-label="关闭设置" disabled={busy}><X size={19}/></button>
       </header>
       <ThemeSettings/>
@@ -156,7 +159,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
                 onClick={() => void operate('provider_activate', item.id)}>设为默认</button>}
             </div>
           </article>)}
-          {!providers.length && <p className="provider-empty muted">添加供应商后即可选择模型。</p>}
+          {!providers.length && <p className="provider-empty muted">暂无供应商</p>}
         </div>
       </> : <form className="connection-form provider-form" onSubmit={event => {
         event.preventDefault();
@@ -164,21 +167,22 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
       }}>
         <fieldset disabled={busy}>
           <div className="provider-field-grid">
-            <label>厂商预设<select value={draft.preset} onChange={event => {
-              const preset = providerPresets.find(item => item.preset === event.target.value);
-              setDraft(preset ? {...draft, ...preset, models: [], proxy_url: ''} : {...draft, preset: ''});
-              setDiagnostic(null);
-            }}>
-              <option value="">自定义</option>
-              {providerPresets.map(preset => <option key={preset.preset} value={preset.preset}>{preset.name}{preset.protocol === 'anthropic' ? ' · Claude 兼容' : ''}</option>)}
-            </select></label>
-            <label>名称<input required value={draft.name} onChange={event => setDraft({...draft, name: event.target.value})}/></label>
+            <div className="select-field">厂商预设<SelectMenu label="厂商预设" value={draft.preset}
+              options={[{value: '', label: '自定义'}, ...providerPresets.map(item => ({value: item.preset, label: item.name,
+                detail: item.protocol === 'anthropic' ? 'Claude 兼容' : 'OpenAI 兼容'}))]}
+              onChange={value => {
+                const preset = providerPresets.find(item => item.preset === value);
+                setDraft(preset ? {...draft, ...preset, models: [], proxy_url: ''} : {...draft, preset: ''});
+                setDiagnostic(null);
+              }}/></div>
+            <EditValue label="名称" value={draft.name} required><input required value={draft.name} onChange={event => setDraft({...draft, name: event.target.value})}/></EditValue>
           </div>
-          <label>端点地址<input required type="url" value={draft.endpoint} placeholder="https://api.example.com/v1"
+          <EditValue label="端点" value={draft.endpoint} required><input required type="url" value={draft.endpoint} placeholder="https://api.example.com/v1"
             onChange={event => {setDraft({...draft, endpoint: event.target.value}); setDiagnostic(null);}}/>
-            {draft.preset.startsWith('deepseek') && draft.network_mode === 'direct' && <small>国内直连，无需代理</small>}
-          </label>
-          <label>API Key<span className="provider-secret">
+          </EditValue>
+          <EditValue key={String(Boolean(original?.has_secret && original.endpoint === draft.endpoint.trim()))} label="API Key"
+            value={original?.has_secret && original.endpoint === draft.endpoint.trim() ? '••••••••' : undefined} required>
+            <span className="provider-secret">
             <input required={!original?.has_secret || original?.endpoint !== draft.endpoint.trim()}
               type={visible ? 'text' : 'password'} autoComplete="off" value={secret}
               placeholder={original?.has_secret ? '留空保留已保存的密钥' : '输入供应商 API Key'}
@@ -186,15 +190,26 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
             <button type="button" className="icon-button" aria-label={visible ? '隐藏 API Key' : '显示 API Key'} onClick={() => setVisible(!visible)}>
               {visible ? <EyeOff size={17}/> : <Eye size={17}/>}
             </button>
-          </span></label>
+          </span></EditValue>
           <div className="provider-model-heading"><strong>模型列表</strong>
-            <button type="button" className="secondary-button" onClick={() => void operate('provider_discover')}>拉取模型</button>
+            <button ref={discoverTrigger} type="button" className="secondary-button" aria-expanded={catalog !== null}
+              onClick={() => catalog ? setCatalog(null) : void operate('provider_discover')}>拉取模型</button>
           </div>
-          {catalog && <section className="provider-catalog" aria-label="选择可用模型">
+          {catalog && <Popover anchor={discoverTrigger} keepOpen={discoverTrigger} alignEnd close={restore => {
+            setCatalog(null);
+            if (restore) discoverTrigger.current?.focus();
+          }}><section className="provider-catalog" aria-label="选择可用模型">
             <header><strong>选择可用模型</strong><button type="button" className="icon-button" aria-label="关闭模型选择" onClick={() => setCatalog(null)}><X size={16}/></button></header>
-            <div className="provider-catalog-list">
-              {catalog.map(item => <label key={item.id} className="checkbox-field">
-                <input type="checkbox" checked={selected.includes(item.id)} onChange={event =>
+            <div className="provider-catalog-list" onKeyDown={event => {
+              if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+              const options = [...event.currentTarget.querySelectorAll('input')];
+              const index = options.indexOf(event.target as HTMLInputElement);
+              if (index < 0) return;
+              event.preventDefault();
+              options[(index + (event.key === 'ArrowDown' ? 1 : options.length - 1)) % options.length]?.focus();
+            }}>
+              {catalog.map((item, index) => <label key={item.id} className="checkbox-field">
+                <input type="checkbox" autoFocus={index === 0} checked={selected.includes(item.id)} onChange={event =>
                   setSelected(event.currentTarget.checked ? [...selected, item.id] : selected.filter(id => id !== item.id))}/>
                 <span>{item.id}</span>{item.context_tokens !== null && <small>{item.context_tokens.toLocaleString()} 上下文</small>}
               </label>)}
@@ -204,7 +219,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
               setDraft({...draft, models: mergeModels(draft.models, catalog.filter(item => selected.includes(item.id)))});
               setCatalog(null);
             }}>添加选中模型</button>
-          </section>}
+          </section></Popover>}
           <ol className="provider-models">
             {draft.models.map((item, index) => <li key={item.id} draggable onDragStart={event => {
               setDragging(index);
@@ -222,21 +237,19 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
               <button type="button" className="icon-button" aria-label={`移除 ${item.id}`} onClick={() => setDraft({...draft, models: draft.models.filter(model => model.id !== item.id)})}><X size={14}/></button>
             </li>)}
           </ol>
-          <div className="provider-manual">
+          <EditAction label="手动添加"><div className="provider-manual">
             <input aria-label="手动输入模型 ID" placeholder="手动输入模型 ID" value={manual} onChange={event => setManual(event.target.value)}
               onKeyDown={event => {if (event.key === 'Enter' && manual.trim()) {event.preventDefault(); addManual();}}}/>
             <button type="button" className="secondary-button" disabled={!manual.trim()} onClick={addManual}>添加</button>
-          </div>
+          </div></EditAction>
           {selectedModel && <>
             <div className="provider-field-grid">
-              <label>测试与配置模型<select value={selectedModel.id} onChange={event => {
-                setTestModel(event.target.value); setDiagnostic(null);
-              }}>
-                {draft.models.map(item => <option key={item.id} value={item.id}>{item.id}</option>)}
-              </select></label>
+              <div className="select-field">测试与配置模型<SelectMenu label="测试与配置模型" value={selectedModel.id}
+                options={draft.models.map(item => ({value: item.id, label: item.id}))}
+                onChange={value => {setTestModel(value); setDiagnostic(null);}}/></div>
             </div>
             <details className="advanced" key={selectedModel.id}>
-              <summary>模型能力、重试与计价</summary>
+              <summary>模型能力</summary>
               <div>
                 <CapabilitySettings model={selectedModel} change={fields =>
                   setDraft({...draft, models: draft.models.map(item => item.id === selectedModel.id ? {...item, ...fields} : item)})}/>
@@ -249,39 +262,41 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
                 <label>模型请求重试次数<input required type="number" min="0" max="5" step="1" value={selectedModel.retries ?? 1}
                   onChange={event => setDraft({...draft, models: draft.models.map(item =>
                     item.id === selectedModel.id ? {...item, retries: event.target.valueAsNumber} : item)})}/></label>
-                <label>备用模型<select value={selectedModel.fallback ?? ''} onChange={event =>
-                  setDraft({...draft, models: draft.models.map(item =>
-                    item.id === selectedModel.id ? {...item, fallback: event.target.value} : item)})}>
-                  <option value="">关闭自动切换</option>
-                  {draft.models.filter(item => item.id !== selectedModel.id).map(item =>
-                    <option key={item.id} value={`provider:${draft.id}:${item.id}`}>{item.id} · 当前供应商</option>)}
-                  {fallbackModels.filter(item => !item.name.startsWith(`provider:${draft.id}:`)).map(item =>
-                    <option key={item.name} value={item.name}>{item.model} · {item.endpoint}</option>)}
-                </select></label>
-                {([['input_price', '输入单价'], ['output_price', '输出单价'], ['currency', '币种'], ['units', '每单价的 Token 数']] as const)
-                  .map(([field, label]) => <label key={field}>{label}
-                    <input value={selectedModel[field] ?? ''} placeholder={field === 'units' ? '1000000' : field === 'currency' ? 'CNY 或 USD' : undefined}
-                      type={field === 'units' ? 'number' : 'text'} min={field === 'units' ? 1 : undefined}
-                      step={field === 'units' ? 1 : undefined} inputMode={field === 'currency' ? 'text' : 'decimal'}
-                      onChange={event => {
-                        const value = field === 'units' ? (event.target.value === '' ? undefined : event.target.valueAsNumber) : event.target.value;
-                        setDraft({...draft, models: draft.models.map(item => item.id === selectedModel.id ? {...item, [field]: value} : item)});
-                      }}/>
-                  </label>)}
+                <div className="select-field">备用模型<SelectMenu label="备用模型" value={selectedModel.fallback ?? ''}
+                  options={[{value: '', label: '关闭自动切换'},
+                    ...draft.models.filter(item => item.id !== selectedModel.id).map(item =>
+                      ({value: `provider:${draft.id}:${item.id}`, label: item.id, detail: '当前供应商'})),
+                    ...fallbackModels.filter(item => !item.name.startsWith(`provider:${draft.id}:`)).map(item =>
+                      ({value: item.name, label: item.model, detail: item.endpoint}))]}
+                  onChange={fallback => setDraft({...draft, models: draft.models.map(item =>
+                    item.id === selectedModel.id ? {...item, fallback} : item)})}/></div>
+              </div>
+            </details>
+            <details className="advanced" key={selectedModel.id + ':pricing'}>
+              <summary>模型计价</summary><div>
+                {([['input_price', '输入单价'], ['output_price', '输出单价']] as const)
+                  .map(([field, label]) => <EditValue key={field} label={label} value={selectedModel[field]}>
+                    <input value={selectedModel[field] ?? ''} inputMode="decimal" onChange={event => {
+                      const price = event.target.value;
+                      setDraft({...draft, models: draft.models.map(item => item.id === selectedModel.id ? {...item, [field]: price} : item)});
+                    }}/>
+                  </EditValue>)}
+                <EditValue label="币种" value={selectedModel.currency}><PricingChoice kind="currency" value={selectedModel.currency ?? ''}
+                  change={currency => setDraft({...draft, models: draft.models.map(item =>
+                    item.id === selectedModel.id ? {...item, currency} : item)})}/></EditValue>
+                <EditValue label="计价单位" value={selectedModel.units ?? 1000000}><PricingChoice kind="units" value={selectedModel.units ?? 1000000}
+                  change={value => setDraft({...draft, models: draft.models.map(item =>
+                    item.id === selectedModel.id ? {...item, units: value ? Number(value) : undefined} : item)})}/></EditValue>
               </div>
             </details>
           </>}
           <div className="provider-field-grid provider-network">
-            <label>API 协议<select value={draft.protocol} onChange={event => {
-              setDraft({...draft, protocol: event.target.value as Provider['protocol']}); setDiagnostic(null);
-            }}>
-              <option value="openai">OpenAI 兼容</option><option value="anthropic">Claude 兼容</option>
-            </select></label>
-            <label>网络模式<select value={draft.network_mode} onChange={event => {
-              setDraft({...draft, network_mode: event.target.value as Provider['network_mode']}); setDiagnostic(null);
-            }}>
-              <option value="direct">直连</option><option value="system">跟随系统代理</option><option value="custom">自定义代理</option>
-            </select></label>
+            <div className="select-field">API 协议<SelectMenu label="API 协议" value={draft.protocol}
+              options={[{value: 'openai', label: 'OpenAI 兼容'}, {value: 'anthropic', label: 'Claude 兼容'}]}
+              onChange={value => {setDraft({...draft, protocol: value as Provider['protocol']}); setDiagnostic(null);}}/></div>
+            <div className="select-field">网络模式<SelectMenu label="网络模式" value={draft.network_mode}
+              options={[{value: 'direct', label: '直连'}, {value: 'system', label: '跟随系统代理'}, {value: 'custom', label: '自定义代理'}]}
+              onChange={value => {setDraft({...draft, network_mode: value as Provider['network_mode']}); setDiagnostic(null);}}/></div>
           </div>
           {draft.network_mode === 'custom' && <label>代理地址<input required type="url" value={draft.proxy_url}
             placeholder="http://127.0.0.1:7890"
@@ -290,7 +305,7 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
         {diagnostic && <div className="provider-diagnostic" role="status">
           <strong>{diagnostic.model ? `${diagnostic.model} · ${diagnostic.error ? '推理测试失败' : '推理测试通过'}`
             : diagnostic.error ? '网络诊断失败' : '网络诊断通过（未测试推理）'}</strong>
-          {diagnostic.error && <div className="provider-diagnostic-error">{diagnostic.error} · {diagnosticHints[diagnostic.error] ?? '请检查服务和模型配置。'}</div>}
+          {diagnostic.error && <Help label="诊断详情">{diagnostic.error} · {diagnosticHints[diagnostic.error] ?? '检查服务和模型配置'}</Help>}
           <span>DNS {diagnostic.dns_ms === null ? '未测得' : `${diagnostic.dns_ms} ms`}</span>
           <span>TLS {diagnostic.tls_ms === null ? '未测得' : `${diagnostic.tls_ms} ms`}</span>
           <span>HTTP {diagnostic.http_status ?? '未收到'}</span>

@@ -9,6 +9,7 @@ import './activity.css';
 const toolLabels: Record<string, string> = {
   running: '运行中', completed: '完成', failed: '错误', denied: '已拒绝', cancelled: '已取消',
 };
+const elapsed = (ms: number) => ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`;
 
 export function toolStatus(status: string) {
   return toolLabels[status] ?? status;
@@ -22,26 +23,59 @@ const toolDisplay = {
   diff_preview: {icon: GitCompareArrows, label: '差异'},
 } satisfies Record<string, {icon: typeof Terminal; label: string}>;
 
-export function ToolCallCard({tool}: {tool: ToolCall}) {
+export function ToolCallCard({tool, compact = false}: {tool: ToolCall; compact?: boolean}) {
+  const [open, setOpen] = useState(false);
   const {name, source, status, duration} = tool;
   const output = tool.output || tool.stream;
   const {icon: Icon, label} = toolDisplay[name as keyof typeof toolDisplay] ?? {icon: Wrench, label: name};
   const Status = status === 'completed' ? Check : status === 'running' ? Dot : X;
   const summary = toolSummary(tool);
   const parameters = tool.arguments ?? (parseCheck(output)?.command ? {command: parseCheck(output)?.command} : undefined);
-  return <details className="activity-card tool-call">
-    <summary className="activity-card-row" title={source ? `${name} · ${source}` : name}>
-      <span className="activity-glyph" aria-hidden="true"><Icon size={15}/></span>
+  return <details className={`activity-card tool-call ${compact ? 'tool-pill' : ''}`}
+    onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="activity-card-row" title={[name, source, summary, toolStatus(status)].filter(Boolean).join(' · ')}>
+      {!compact && <span className="activity-glyph" aria-hidden="true"><Icon size={15}/></span>}
+      {compact && <span className="activity-status" data-status={status} aria-label={toolStatus(status)}><Status size={13}/></span>}
       <span className="activity-name" title={summary || label}>{label}{summary && <code> · {summary}</code>}</span>
-      <span className="activity-status" data-status={status}><Status size={13} aria-hidden="true"/>{toolStatus(status)}</span>
-      {duration !== undefined && <span className="activity-time">{duration >= 1000 ? `${(duration / 1000).toFixed(1)}s` : `${duration}ms`}</span>}
+      {!compact && <span className="activity-status" data-status={status}><Status size={13} aria-hidden="true"/>{toolStatus(status)}</span>}
+      {duration !== undefined && <span className="activity-time">{elapsed(duration)}</span>}
       <ChevronDown className="activity-chevron" size={14} aria-hidden="true"/>
     </summary>
-    {parameters && Object.keys(parameters).length > 0 && <pre className="activity-raw activity-arguments" tabIndex={0}
+    {open && parameters && Object.keys(parameters).length > 0 && <pre className="activity-raw activity-arguments" tabIndex={0}
       aria-label="工具参数">{JSON.stringify(parameters, null, 2)}</pre>}
-    {output && <pre className="activity-raw" tabIndex={0} aria-label="工具输出">{output}</pre>}
-    {!output && !parameters && <p className="muted activity-empty">暂无输出。</p>}
+    {open && output && <pre className="activity-raw" tabIndex={0} aria-label="工具输出">{output}</pre>}
+    {open && !output && !parameters && <p className="muted activity-empty">暂无输出</p>}
   </details>;
+}
+
+export function TurnTools({tools}: {tools: (ToolCall & {id: string | number})[]}) {
+  const groups: typeof tools[] = [];
+  for (const tool of tools) {
+    const last = groups.at(-1);
+    if (last?.[0].name === tool.name && last[0].source === tool.source) last.push(tool);
+    else groups.push([tool]);
+  }
+  return <div className="turn-tools" aria-label="本轮工具">
+    {groups.map(group => {
+      const [first] = group;
+      if (group.length === 1) return <ToolCallCard key={first.id} tool={first} compact/>;
+      const status = group.some(tool => tool.status === 'running') ? 'running'
+        : group.find(tool => tool.status !== 'completed')?.status ?? 'completed';
+      const Icon = status === 'completed' ? Check : status === 'running' ? Dot : X;
+      const target = toolSummary(first);
+      const duration = group.reduce((sum, tool) => sum + (tool.duration ?? 0), 0);
+      return <details className="activity-card tool-pill" key={first.id}>
+        <summary className="activity-card-row" title={target || first.name}>
+          <span className="activity-status" aria-label={toolStatus(status)} data-status={status}><Icon size={13}/></span>
+          <span className="activity-name">{toolDisplay[first.name as keyof typeof toolDisplay]?.label ?? first.name} ×{group.length}
+            {target && <code> · {target}</code>}</span>
+          {group.every(tool => tool.duration !== undefined) && <span className="activity-time">{elapsed(duration)}</span>}
+          <ChevronDown className="activity-chevron" size={14}/>
+        </summary>
+        <div className="tool-group-cards">{group.map(tool => <ToolCallCard key={tool.id} tool={tool} compact/>)}</div>
+      </details>;
+    })}
+  </div>;
 }
 
 function LiveToolOutput({output, label}: {output: string; label: string}) {

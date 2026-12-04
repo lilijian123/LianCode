@@ -1,11 +1,13 @@
 import { useState } from 'react';
+import {SelectMenu} from './overlays';
+import {EditValue} from './compact-controls';
 import type { FormEvent, ReactNode } from 'react';
 import { Braces, Check, CircleAlert, Plus, X } from 'lucide-react';
 import { ExecutionActivity, FileReview } from './activity';
 import type { Model, SessionEvent } from './session';
 import { sessionSpend } from './conversation-metrics';
 import type { conversationMetrics } from './conversation-metrics';
-import {CapabilitySettings, ModelMetadata} from './model-metadata';
+import {CapabilitySettings, ModelMetadata, PricingChoice} from './model-metadata';
 import { ThemeSettings } from './theme';
 
 export { toolStatus } from './activity';
@@ -36,13 +38,13 @@ export function Inspector({pane, onPane, events, metrics, close, files}: {
       {pane === 'review' && <FileReview events={events}/>}
       {pane === 'activity' && <ExecutionActivity events={events}/>}
       {pane === 'usage' && <>
-        <h2><Braces size={16}/> 最近一次模型请求</h2>
+        <h2><Braces size={16}/> 最近请求</h2>
         <dl className="usage-list context-usage">
           <div><dt>上下文输入 / 窗口</dt><dd>{metrics.input === null ? '未报告' :
             `${metrics.estimated ? '约 ' : ''}${metrics.input.toLocaleString('zh-CN')} / ${metrics.limit?.toLocaleString('zh-CN') ?? '—'}`}</dd></div>
           <div><dt>缓存命中 Token</dt><dd>{metrics.cache === null ? '未报告' : `${metrics.cached?.toLocaleString('zh-CN')}（${metrics.cache.toFixed(1)}%）`}</dd></div>
         </dl>
-        <h2><Braces size={16}/> 模型用量</h2>
+        <h2><Braces size={16}/> 会话用量</h2>
         <dl className="usage-list">
           {([['输入 Token', 'prompt_tokens'], ['输出 Token', 'completion_tokens'], ['合计 Token', 'total_tokens']] as const)
             .map(([label, key]) => {
@@ -73,8 +75,10 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
   const [clear, setClear] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
+  const [editRevision, setEditRevision] = useState(0);
   const editing = models.some(model => model.name === config.name);
   function select(model: Model) {
+    setEditRevision(value => value + 1);
     setConfig(model);
     setSecret('');
     setClear(false);
@@ -100,7 +104,7 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
   return <div className="modal-backdrop" onMouseDown={event => {if (event.target === event.currentTarget && !busy) close();}}>
     <section className="modal" role="dialog" aria-modal="true" aria-labelledby="model-settings-title">
       <header className="modal-header">
-        <div><h2 id="model-settings-title">设置</h2></div>
+        <div><h2 id="model-settings-title">旧连接</h2></div>
         <button type="button" className="icon-button" aria-label="关闭模型设置" onClick={close} disabled={busy}><X size={19}/></button>
       </header>
       <ThemeSettings/>
@@ -110,17 +114,17 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
           {model.name}<ModelMetadata model={model}/></button>)}
         <button type="button" onClick={() => select(blankModel)} disabled={busy}><Plus size={14}/> 新建连接</button>
       </div>
-      <form onSubmit={submit} className="connection-form">
+      {editRevision > 0 && <form key={editRevision} onSubmit={submit} className="connection-form">
         <fieldset disabled={busy}>
-          <label>连接名称<input autoFocus required placeholder="我的模型" value={config.name}
-            onChange={event => setConfig({...config, name: event.target.value})}/></label>
-          <label>API 地址<input required type="url" placeholder="https://api.example.com/v1" value={config.endpoint}
-            onChange={event => setConfig({...config, endpoint: event.target.value})}/></label>
-          <label>模型 ID<input required placeholder="服务提供商的模型名称" value={config.model}
-            onChange={event => setConfig({...config, model: event.target.value})}/></label>
-          <label>API 密钥<input type="password" autoComplete="off" placeholder={editing ? '留空保留已保存的密钥' : '可选'}
-            value={secret} disabled={clear} onChange={event => setSecret(event.target.value)}/></label>
-          {editing && <label className="checkbox-field"><input type="checkbox" checked={clear} onChange={event => {
+          <EditValue label="名称" value={config.name} required><input required placeholder="我的模型" value={config.name}
+            onChange={event => setConfig({...config, name: event.target.value})}/></EditValue>
+          <EditValue label="API 地址" value={config.endpoint} required><input required type="url" placeholder="https://api.example.com/v1" value={config.endpoint}
+            onChange={event => setConfig({...config, endpoint: event.target.value})}/></EditValue>
+          <EditValue label="模型 ID" value={config.model} required><input required placeholder="服务提供商的模型名称" value={config.model}
+            onChange={event => setConfig({...config, model: event.target.value})}/></EditValue>
+          <EditValue label="API 密钥" value={clear ? '将清除' : secret ? '••••••••' : '按需配置'}><input type="password" autoComplete="off" placeholder={editing ? '留空保留已保存的密钥' : '可选'}
+            value={secret} disabled={clear} onChange={event => setSecret(event.target.value)}/></EditValue>
+          {editing && <label className="checkbox-field"><input type="checkbox" role="switch" checked={clear} onChange={event => {
             setClear(event.target.checked);
             if (event.target.checked) setSecret('');
           }}/>清除已保存的密钥</label>}
@@ -134,20 +138,21 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
                 onChange={event => setConfig({...config, max_rounds: event.target.valueAsNumber})}/></label>
               <label>模型请求重试次数<input type="number" required min="0" max="5" step="1" value={config.retries ?? 1}
                 onChange={event => setConfig({...config, retries: event.target.valueAsNumber})}/></label>
-              <label>备用模型<select value={config.fallback ?? ''}
-                onChange={event => setConfig({...config, fallback: event.target.value})}>
-                <option value="">关闭自动切换</option>
-                {fallbackModels.filter(item => item.name !== config.name).map(item =>
-                  <option key={item.name} value={item.name}>{item.model} · {item.endpoint}</option>)}
-              </select></label>
-              <label>输入单价<input inputMode="decimal" value={config.input_price ?? ''}
-                onChange={event => setConfig({...config, input_price: event.target.value})}/></label>
-              <label>输出单价<input inputMode="decimal" value={config.output_price ?? ''}
-                onChange={event => setConfig({...config, output_price: event.target.value})}/></label>
-              <label>币种<input placeholder="CNY 或 USD" value={config.currency ?? ''}
-                onChange={event => setConfig({...config, currency: event.target.value})}/></label>
-              <label>每单价的 Token 数<input type="number" min="1" step="1" value={config.units ?? 1000000}
-                onChange={event => setConfig({...config, units: event.target.valueAsNumber})}/></label>
+              <div className="select-field">备用模型<SelectMenu label="备用模型" value={config.fallback ?? ''}
+                options={[{value: '', label: '关闭自动切换'}, ...fallbackModels.filter(item => item.name !== config.name)
+                  .map(item => ({value: item.name, label: item.model, detail: item.endpoint}))]}
+                onChange={fallback => setConfig({...config, fallback})}/></div>
+            </div>
+          </details>
+          <details className="advanced"><summary>模型计价</summary><div>
+              <EditValue label="输入单价" value={config.input_price}><input inputMode="decimal" value={config.input_price ?? ''}
+                onChange={event => setConfig({...config, input_price: event.target.value})}/></EditValue>
+              <EditValue label="输出单价" value={config.output_price}><input inputMode="decimal" value={config.output_price ?? ''}
+                onChange={event => setConfig({...config, output_price: event.target.value})}/></EditValue>
+              <EditValue label="币种" value={config.currency}><PricingChoice kind="currency"
+                value={config.currency ?? ''} change={currency => setConfig({...config, currency})}/></EditValue>
+              <EditValue label="计价单位" value={config.units ?? 1000000}><PricingChoice kind="units"
+                value={config.units ?? 1000000} change={units => setConfig({...config, units: units ? Number(units) : 1000000})}/></EditValue>
             </div>
           </details>
         </fieldset>
@@ -156,7 +161,7 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
           <button type="submit" value="test" className="secondary-button" disabled={busy}>测试连接</button>
           <button type="submit" value="save" className="primary-button" disabled={busy}>{busy ? '处理中…' : '保存连接'}</button>
         </footer>
-      </form>
+      </form>}
     </section>
   </div>;
 }

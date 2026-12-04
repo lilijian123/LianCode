@@ -39,3 +39,9 @@ export function approvalRejection(approval: Approval, input: string) {
   const feedback = input.trim();
   return feedback ? {op: 'approve', approval_id: approval.approval_id, allow: false, feedback} : null;
 }
+
+export function approvalDiffExcerpt(lines: string[]) {
+  const change = lines.findIndex(line => /^[+-]/.test(line) && !/^(\+\+\+|---) /.test(line));
+  const start = Math.max(0, change - 2);
+  return lines.slice(start, start + 6);
+}
