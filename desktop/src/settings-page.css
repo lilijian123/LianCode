@@ -1,0 +1,41 @@
+.app[hidden] {display: none;}
+.settings-page {display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); height: 100%; background: var(--bg-canvas);}
+.settings-sidebar {display: flex; flex-direction: column; gap: 16px; overflow: auto; padding: 20px 12px; background: var(--bg-sidebar); border-right: 1px solid var(--border-subtle);}
+.settings-back {justify-content: flex-start; align-self: flex-start;}
+.settings-search {display: flex; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-surface); color: var(--muted);}
+.settings-search:focus-within {border-color: var(--border-focus);}
+.settings-search input {min-width: 0; width: 100%; height: 32px; padding: 0; border: 0; background: transparent; box-shadow: none; outline: none;}
+.settings-sidebar nav {display: grid; gap: 3px;}
+.settings-sidebar nav button {display: flex; align-items: center; gap: 9px; border-radius: 7px; padding: 8px; text-align: left; color: var(--muted);}
+.settings-sidebar nav button:hover {background: var(--bg-hover); color: var(--text);}
+.settings-sidebar nav button[aria-current] {background: var(--bg-active); color: var(--text);}
+.settings-content {overflow: auto; padding: 26px clamp(14px, 4vw, 52px);}
+.settings-content-inner {max-width: 760px; margin: 0 auto;}
+.settings-heading {display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px;}
+.settings-heading h1 {margin: 0; font-size: 20px;}
+.settings-saved {display: inline-flex; gap: 4px; align-items: center; color: var(--muted); white-space: nowrap; font-size: 12px;}
+.settings-group {display: grid; gap: 8px; margin-bottom: 18px;}
+.settings-group > h2 {margin: 6px 0 0; font-size: 15px;}
+.settings-card, .settings-row {min-width: 0; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 9px; padding: 12px;}
+.settings-row {display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 58px;}
+.settings-row > div:first-child {min-width: 0;}
+.settings-row small {display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere;}
+.settings-row strong {font-weight: 550;}
+.settings-control {flex-shrink: 0; max-width: 58%;}
+.settings-control details li {margin-bottom: 4px;}
+.settings-control .theme-options {gap: 2px; padding: 3px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-canvas);}
+.settings-control .theme-options button {border-color: transparent; padding: 4px 9px; white-space: nowrap;}
+.settings-control .theme-options button:hover {background: var(--bg-hover);}
+.settings-control .theme-options button[aria-pressed="true"] {background: var(--bg-active); color: var(--accent);}
+.settings-actions {display: flex; flex-wrap: wrap; gap: 5px;}
+.settings-switch {appearance: none; display: block; padding: 0; width: 30px; height: 17px; background: var(--bg-hover); border: 1px solid var(--border-subtle); border-radius: 20px; cursor: pointer;}
+.settings-switch::before {content: ''; display: block; width: 11px; height: 11px; margin: 2px; border-radius: 50%; background: var(--muted);}
+.settings-switch:checked {background: var(--bg-active); border-color: var(--border-focus);}
+.settings-switch:checked::before {background: var(--accent); transform: translateX(13px);}
+.settings-switch:focus-visible {outline: 2px solid var(--border-focus); outline-offset: 2px;}
+.settings-card fieldset {border: 0; margin: 0; padding: 0; min-width: 0;}
+.settings-card input:not([type="checkbox"]) {display: block; width: 100%; margin-top: 3px; padding: 7px 8px; color: var(--text); background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: 7px;}
+.settings-card h2 {font-size: 15px; margin-bottom: 8px;}
+.settings-card .providers-toolbar {flex-wrap: wrap;}
+.app[data-density="compact"] .turn + .turn {margin-top: 12px;}
+.app[data-density="compact"] .task-row {min-height: 27px; margin: 0;}

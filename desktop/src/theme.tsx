@@ -7,13 +7,14 @@ const labels: Record<Theme, string> = {light: '浅色', warm: '暖色', dark: '�
 const ThemeContext = createContext<{theme: Theme; setTheme: (theme: Theme) => void} | null>(null);
 
 export function ThemeProvider({children}: {children: ReactNode}) {
-  const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem('liancode.theme');
-    return themes.find(value => value === saved) ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-  });
+  const [theme, setTheme] = useState<Theme>(() => themes.find(value => value === document.documentElement.dataset.theme) ?? 'light');
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem('liancode.theme', theme);
+    try {
+      localStorage.setItem('liancode.theme', theme);
+    } catch {
+      // The selected theme still applies to this window.
+    }
   }, [theme]);
   return <ThemeContext.Provider value={{theme, setTheme}}>{children}</ThemeContext.Provider>;
 }
@@ -24,19 +25,17 @@ export function useTheme() {
   return {theme, setTheme, nextTheme: next, nextLabel: labels[next]};
 }
 
-export function ThemeSettings() {
+export function ThemeSettings({onSaved}: {onSaved: () => void}) {
   const {theme, setTheme} = useTheme();
-  return <section className="theme-settings" aria-labelledby="theme-title">
-    <h3 id="theme-title">外观主题</h3>
-    <div className="theme-options" onKeyDown={event => {
+  return <div role="group" aria-label="主题" className="theme-options" onKeyDown={event => {
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
       const index = (themes.indexOf(theme) + (event.key === 'ArrowRight' ? 1 : 2)) % themes.length;
       setTheme(themes[index]);
+      onSaved();
       event.currentTarget.querySelectorAll('button')[index]?.focus();
     }}>
       {themes.map(value => <button key={value} type="button" aria-pressed={theme === value}
-        onClick={() => setTheme(value)}>{labels[value]}</button>)}
-    </div>
-  </section>;
+        onClick={() => {setTheme(value); onSaved();}}>{labels[value]}</button>)}
+  </div>;
 }

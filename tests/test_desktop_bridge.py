@@ -8,9 +8,14 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from threading import Event
+from time import time
+from unittest.mock import patch
 
+import httpx
 from keyring.backend import KeyringBackend
 
+from liancode.agent.desktop_bridge import DesktopSessionServer
 from liancode.agent.transport import exclusive_session_writer
 from liancode.collaboration import Teams
 from liancode.orchestration import Planning
@@ -58,7 +63,8 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(line, (await self.process.stderr.read()).decode(errors="replace") if not line else "")
         address = json.loads(line)
         self.assertEqual(address["host"], "127.0.0.1")
-        self.assertEqual(address.keys(), {"host", "port"})
+        self.assertEqual(address.keys(), {"status", "host", "port"})
+        self.assertEqual(address["status"], "ready")
         self.host, self.port = address["host"], address["port"]
 
     async def stop_bridge(self):
@@ -288,6 +294,38 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Store(self.database).settings("ui")["projects"], [str(self.project)])
         self.assertEqual((await self.request("list_tasks"))["tasks"], [renamed["task"]])
 
+    async def test_bridge_reports_storage_failure_and_keeps_accepting_requests(self):
+        config = self.workspace / ".harness"
+        config.mkdir(exist_ok=True)
+        (config / "workspace.json").write_text("{", encoding="utf-8")
+        failure = await self.request("workspace")
+        self.assertEqual(failure["code"], "invalid_local_data")
+        self.assertFalse(failure["retryable"])
+        self.assertIn("配置", failure["message"])
+        self.assertTrue((await self.request("ping"))["ok"])
+
+    async def test_slow_workspace_lookup_does_not_block_heartbeat(self):
+        started, release = Event(), Event()
+
+        def slow_snapshot():
+            started.set()
+            release.wait(2)
+            return {"ok": True}
+
+        async with httpx.AsyncClient() as client:
+            bridge = DesktopSessionServer(Store(self.database), self.token, None, client)
+            async with await bridge.start() as server:
+                self.host, self.port = server.sockets[0].getsockname()
+                with patch.object(bridge, "_workspace_snapshot", slow_snapshot):
+                    slow = asyncio.create_task(self.request("workspace"))
+                    try:
+                        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+                        self.assertTrue((await asyncio.wait_for(self.request("ping"), 1))["ok"])
+                        self.assertFalse(slow.done())
+                    finally:
+                        release.set()
+                        await slow
+
     async def test_workspace_connection_and_task_limit_preferences(self):
         config = {"name": "test", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture",
                   "tool_calling": False, "vision": True}
@@ -307,6 +345,59 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.request("budget_save", task=task, budget=dict(override, rounds=-1)))["ok"])
         self.assertEqual((await self.request("snapshot", task=task))["budget"], override)
         self.assertEqual((await self.request("budget_save", task=task, budget=None))["budget"], defaults)
+        per_run = {"cost": "0.25", "currency": "USD", "rounds": 1}
+        self.assertEqual((await self.request("budget_save", scope="run", budget=per_run))["budget"], per_run)
+        snapshot = await self.request("snapshot", task=task)
+        self.assertEqual(snapshot["run_budget"], per_run)
+        self.assertEqual(snapshot["budget"], defaults)
+
+    async def test_workbench_preferences_validate_and_survive_restart(self):
+        defaults = (await self.request("settings_get"))["settings"]
+        self.assertEqual(defaults["density"], "standard")
+        self.assertEqual(defaults["compact_percent"], 80)
+        changes = {"density": "compact", "code_size": 16, "window_permission": "assist",
+                   "auto_title": False, "mcp_enabled": False, "cron_enabled": False}
+        for key, value in changes.items():
+            self.assertEqual((await self.request("settings_save", key=key, value=value))["value"], value)
+        for key, value in {"code_size": True, "compact_percent": 99, "window_permission": "allow",
+                           "snapshot_days": -1, "secret": "private"}.items():
+            self.assertFalse((await self.request("settings_save", key=key, value=value))["ok"])
+        await self.stop_bridge()
+        await self.start_bridge()
+        self.assertEqual((await self.request("settings_get"))["settings"], defaults | changes)
+        info = await self.request("runtime_info")
+        self.assertEqual(info["database"], str(self.database))
+        self.assertEqual(info["config"], str(self.workspace / ".harness"))
+        self.assertNotIn(str(self.workspace), json.dumps(info["diagnostic"]))
+        self.assertFalse((await self.request("open_storage", kind="arbitrary"))["ok"])
+        task = Store(self.database).new_task(str(self.project), "诊断样本")
+        Store(self.database).event(task, None, "hook_error", {"detail": "private"})
+        report = (await self.request("runtime_info"))["diagnostic"]
+        self.assertEqual(report["recent_events"][0]["kind"], "hook_error")
+        self.assertNotIn("private", json.dumps(report))
+
+    async def test_snapshot_cleanup_previews_and_expires_only_old_checkpoints(self):
+        store = Store(self.database)
+        task = store.new_task(str(self.project), "Checkpoint retention")
+        folder = self.database.with_name(self.database.name + ".checkpoints")
+        folder.mkdir()
+        old, latest = (store.start(task, {}) for _ in range(2))
+        for run in (old, latest):
+            store.save("round_checkpoints", str(run), {"project": str(self.project), "files": {}})
+            (folder / f"{run}.zip").touch()
+        old_file = folder / f"{old}.zip"
+        timestamp = time() - 8 * 86400
+        os.utime(old_file, (timestamp, timestamp))
+        self.assertEqual((await self.request("snapshot_cleanup"))["count"], 0)
+        await self.request("settings_save", key="snapshot_days", value=7)
+        self.assertEqual((await self.request("snapshot_cleanup"))["count"], 1)
+        self.assertTrue(old_file.is_file())
+        self.assertEqual((await self.request("snapshot_cleanup", confirm=True))["count"], 1)
+        self.assertFalse(old_file.exists())
+        self.assertIsNone(store.round_checkpoint(old))
+        self.assertIsNotNone(store.round_checkpoint(latest))
+        self.assertTrue((folder / f"{latest}.zip").is_file())
+        self.assertEqual(store.events(task, "round_checkpoint_expired")[0]["data"], {"run": old})
 
     async def test_project_file_tree_combines_git_status_and_read_only_preview(self):
         def git(*args):
@@ -393,6 +484,24 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.01)
         self.assertTrue((await self.request("approve", task=task, approval_id=approval["approval_id"],
                                             allow=False))["ok"])
+
+    async def test_project_rule_auto_approves_only_eligible_file_writes(self):
+        store = Store(self.database)
+        task = store.new_task(str(self.project), "项目写入规则")
+        config = {"name": "test", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture"}
+        self.assertTrue((await self.request("save_model", config=config))["ok"])
+        self.assertTrue((await self.request("tool_setting", task=task, name="write_file", permission="assist"))["ok"])
+        self.assertFalse((await self.request("tool_setting", task=task, name="run_command", permission="assist"))["ok"])
+        self.assertTrue((await self.request("submit", task=task, model="test", request_id="project-rule",
+                                            prompt="写入", permission_mode="ask", direct={
+                                                "name": "write_file", "arguments": {"path": "sample.txt", "text": "内容"},
+                                            }))["ok"])
+        async with asyncio.timeout(5):
+            while (snapshot := await self.request("snapshot", task=task))["active"]:
+                self.assertIsNone(snapshot["approval"])
+                await asyncio.sleep(0.01)
+        self.assertEqual((self.project / "sample.txt").read_text(encoding="utf-8"), "内容")
+        self.assertEqual(store.events(task, "tool_permission")[-1]["data"]["approval"], "approved_mode")
 
     async def test_model_credentials_stay_in_keyring_and_selected_model_runs(self):
         requests = []

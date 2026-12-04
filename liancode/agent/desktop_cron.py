@@ -6,6 +6,7 @@ import keyring
 
 from ..collaboration import CronScheduler
 from ..collaboration.schedule import ScheduledRunStopped
+from ..preferences import workbench_settings
 from .model import KEYRING_SERVICE, ModelConnection
 from .providers import open_http_client
 from .runtime import Agent
@@ -79,6 +80,6 @@ async def poll_schedules(store, runs, agent, *, providers=None, workspace=None, 
                          steering=None, finish_inputs=None):
     while True:
         await asyncio.sleep(15)
-        if not blocked():
+        if not blocked() and workbench_settings(store)["cron_enabled"]:
             await run_due_schedule(store, runs, agent, providers=providers, workspace=workspace,
                                    steering=steering, finish_inputs=finish_inputs)

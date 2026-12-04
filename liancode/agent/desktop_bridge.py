@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from contextvars import ContextVar
 from dataclasses import asdict, fields
 from decimal import Decimal, InvalidOperation
@@ -21,7 +22,7 @@ from .desktop_cron import poll_schedules
 from .desktop_extensions import EXTENSION_OPERATIONS, respond_extensions
 from .desktop_tools import DESKTOP_TOOLS_OPS, desktop_tools_operation, direct_tool
 from .desktop_workspace import FREE_PROJECT, WORKSPACE_OPERATIONS, DesktopWorkspace
-from .desktop_preferences import PREFERENCE_OPERATIONS, budget_for, preferences
+from .desktop_preferences import PREFERENCE_OPERATIONS, budget_for, preferences, run_budget
 from .providers import PROVIDER_OPERATIONS, Providers
 from .transport import LocalSessionServer
 
@@ -145,11 +146,29 @@ class DesktopSessionServer(LocalSessionServer):
         await asyncio.gather(*pending, return_exceptions=True)
 
     async def _respond(self, request):
+        try:
+            return await self._respond_desktop(request)
+        except json.JSONDecodeError:
+            code, message, retryable = "invalid_local_data", "本地配置文件无法读取，请检查配置格式", False
+        except sqlite3.Error as error:
+            retryable = getattr(error, "sqlite_errorcode", 0) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            code, message = ("database_busy", "本地数据库正忙") if retryable else ("database_error", "无法读取或写入本地数据库")
+        except PermissionError:
+            code, message, retryable = "local_access_denied", "本地文件或目录访问被拒绝", False
+        except OSError:
+            code, message, retryable = "local_io_error", "本地文件读写失败", False
+        except Exception:
+            code, message, retryable = "bridge_internal", "本地服务处理请求时遇到异常", False
+        return {"ok": False, "error": code, "code": code, "message": message, "retryable": retryable}
+
+    async def _respond_desktop(self, request):
         operation = request.get("op")
         task = request.get("task")
         if type(task) is int and self.workspace.archived(task):
             return {"ok": False, "error": "task_not_found"}
         if operation in PREFERENCE_OPERATIONS:
+            if operation == "snapshot_cleanup" and (self._runs or self._rollback_project):
+                return {"ok": False, "error": "checkpoint_busy"}
             return await preferences(self.store, self._client, operation, request)
         if operation in FILE_OPERATIONS:
             project = request.get("project")
@@ -160,6 +179,7 @@ class DesktopSessionServer(LocalSessionServer):
             snapshot = await super()._respond(request)
             if snapshot["ok"]:
                 snapshot["budget"] = budget_for(self.store, task)
+                snapshot["run_budget"] = run_budget(self.store)
             return snapshot
         if operation in ("rollback_preview", "rollback_apply"):
             return await self._rollback(operation, task, request.get("run"))
@@ -189,19 +209,7 @@ class DesktopSessionServer(LocalSessionServer):
                 result["active_sessions"] = bool(self._runs)
             return result
         if operation == "workspace":
-            ui = self.store.settings("ui")
-            models = self.store.settings("models")
-            usable = bool(models) or self.providers.has_usable_connection()
-            models.update(self.providers.connections())
-            return {
-                "ok": True,
-                **self.workspace.snapshot(),
-                "models": [{key: value for key, value in model.items() if key in MODEL_FIELDS}
-                           for model in models.values()],
-                "current_model": self.providers.current_model() or ui.get("connection"),
-                "has_usable_model": usable,
-                "conversation_models": self.store.settings("conversation_models"),
-            }
+            return await asyncio.to_thread(self._workspace_snapshot)
         if operation == "list_tasks":
             return {"ok": True, "tasks": self.workspace.snapshot()["tasks"]}
         if operation in WORKSPACE_OPERATIONS:
@@ -256,6 +264,21 @@ class DesktopSessionServer(LocalSessionServer):
                 self.store.save("conversation_models", str(task), name)
             return result
         return await super()._respond(request)
+
+    def _workspace_snapshot(self):
+        ui = self.store.settings("ui")
+        models = self.store.settings("models")
+        usable = bool(models) or self.providers.has_usable_connection()
+        models.update(self.providers.connections())
+        return {
+            "ok": True,
+            **self.workspace.snapshot(),
+            "models": [{key: value for key, value in model.items() if key in MODEL_FIELDS}
+                       for model in models.values()],
+            "current_model": self.providers.current_model() or ui.get("connection"),
+            "has_usable_model": usable,
+            "conversation_models": self.store.settings("conversation_models"),
+        }
 
     def _has_model(self, name):
         return isinstance(name, str) and (

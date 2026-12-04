@@ -1,25 +1,25 @@
 import {SelectMenu} from './overlays';
 import {EditValue, Help} from './compact-controls';
 import {useEffect, useState} from 'react';
-import {X} from 'lucide-react';
 import type {WorkbenchRequest} from './onboarding';
 import type {TaskBudget} from './session';
 
 type SearchSettings = {configured: string; effective: string};
 const emptyBudget: TaskBudget = {cost: '', currency: 'CNY', rounds: 0};
 
-export function WorkbenchPreferences({page, task, request, close}: {
-  page: 'search' | 'budget'; task: number | null; request: WorkbenchRequest; close: () => void;
+export function WorkbenchPreferences({page, task, request, onSaved}: {
+  page: 'search' | 'budget'; task: number | null; request: WorkbenchRequest; onSaved: () => void;
 }) {
   const [endpoint, setEndpoint] = useState('');
   const [effective, setEffective] = useState('');
   const [defaults, setDefaults] = useState<TaskBudget>(emptyBudget);
+  const [runDefaults, setRunDefaults] = useState<TaskBudget>(emptyBudget);
   const [override, setOverride] = useState<TaskBudget | null>(null);
   const [scope, setScope] = useState(task === null ? 'defaults' : 'task');
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  const budget = scope === 'task' ? override ?? defaults : defaults;
+  const budget = scope === 'run' ? runDefaults : scope === 'task' ? override ?? defaults : defaults;
 
   useEffect(() => {
     let mounted = true;
@@ -31,9 +31,10 @@ export function WorkbenchPreferences({page, task, request, close}: {
           setEndpoint(saved.configured);
           setEffective(saved.effective);
         } else {
-          const saved = await request<{defaults: TaskBudget; override: TaskBudget | null}>({op: 'budget_get', task});
+          const saved = await request<{defaults: TaskBudget; override: TaskBudget | null; run_defaults: TaskBudget}>({op: 'budget_get', task});
           if (!mounted) return;
           setDefaults(saved.defaults);
+          setRunDefaults(saved.run_defaults);
           setOverride(saved.override);
         }
         setReady(true);
@@ -47,6 +48,7 @@ export function WorkbenchPreferences({page, task, request, close}: {
 
   function change(fields: Partial<TaskBudget>) {
     if (scope === 'task') setOverride({...budget, ...fields});
+    else if (scope === 'run') setRunDefaults({...budget, ...fields});
     else setDefaults({...budget, ...fields});
   }
 
@@ -62,15 +64,17 @@ export function WorkbenchPreferences({page, task, request, close}: {
           const result = await request<SearchSettings>({op: 'search_save', endpoint});
           setEndpoint(result.configured);
           setEffective(result.effective);
-          setMessage('搜索设置已保存。');
+          onSaved();
         }
       } else {
         const result = await request<{budget: TaskBudget}>({
-          op: 'budget_save', task: scope === 'task' ? task : null, budget: reset ? null : budget,
+          op: 'budget_save', task: scope === 'task' ? task : null, scope: scope === 'run' ? 'run' : 'session',
+          budget: reset ? null : budget,
         });
         if (scope === 'task') setOverride(reset ? null : result.budget);
+        else if (scope === 'run') setRunDefaults(result.budget);
         else setDefaults(result.budget);
-        setMessage(reset ? '已恢复默认提醒。' : '提醒设置已保存。');
+        onSaved();
       }
     } catch (error) {
       setMessage(error instanceof Error ? error.message : String(error));
@@ -79,10 +83,9 @@ export function WorkbenchPreferences({page, task, request, close}: {
     }
   }
 
-  return <div className="modal-backdrop"><form className="modal connection-form" role="dialog"
-    aria-modal="true" aria-labelledby="preferences-title" onSubmit={event => {event.preventDefault(); void save();}}>
-    <header className="modal-header"><h2 id="preferences-title">{page === 'search' ? '联网搜索' : '任务提醒'}</h2>
-      <button type="button" className="icon-button" aria-label="关闭设置" onClick={close}><X size={18}/></button></header>
+  return <form className="settings-card connection-form" aria-label={page === 'search' ? '联网搜索' : '任务提醒'}
+    onSubmit={event => {event.preventDefault(); void save();}}>
+    <h2>{page === 'search' ? '联网搜索' : '任务提醒'}</h2>
     <fieldset disabled={!ready || busy}>
       {page === 'search' ? <>
         <EditValue label="SearXNG 地址" value={endpoint || effective}><input type="url" value={endpoint} placeholder="http://127.0.0.1:8080"
@@ -91,7 +94,8 @@ export function WorkbenchPreferences({page, task, request, close}: {
           {effective && <p>当前使用 <code>{effective}</code></p>}</Help>
       </> : <>
         <div className="select-field">适用范围<SelectMenu label="适用范围" value={scope}
-          options={[{value: 'defaults', label: '所有会话的默认提醒'}, ...(task === null ? [] : [{value: 'task', label: '当前会话'}])]}
+          options={[{value: 'defaults', label: '所有会话的默认提醒'}, {value: 'run', label: '每次 Agent 任务'},
+            ...(task === null ? [] : [{value: 'task', label: '当前会话'}])]}
           onChange={setScope}/></div>
         <EditValue label="累计费用" value={budget.cost ? `${budget.cost} ${budget.currency}` : '关闭'}><input inputMode="decimal" placeholder="留空关闭" value={budget.cost}
           onChange={event => change({cost: event.target.value})}/></EditValue>
@@ -110,5 +114,5 @@ export function WorkbenchPreferences({page, task, request, close}: {
         disabled={!ready || busy} onClick={() => void save(false, true)}>使用默认提醒</button>}
       <button className="primary-button" disabled={!ready || busy}>{busy ? '处理中…' : '保存'}</button>
     </footer>
-  </form></div>;
+  </form>;
 }

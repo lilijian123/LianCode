@@ -13,6 +13,7 @@ from ..memory import ContextLimit, SessionContext, context
 from ..memory.context import size, supervised_context
 from ..memory.maintenance import register_memory_tools
 from ..memory.project import project_context_sections
+from ..preferences import workbench_settings
 from ..orchestration import Planning
 from ..tools import ToolOutcome, Tools, WorkspaceReview, schema
 from ..tools.checkpoint import RoundCheckpoint
@@ -86,7 +87,8 @@ class Agent:
                 return accepted
 
         project_path = Path(project).resolve()
-        checkpoint = RoundCheckpoint(self.store, project_path, run) if code_checkpoint and approve else None
+        preferences = workbench_settings(self.store)
+        checkpoint = RoundCheckpoint(self.store, project_path, run) if code_checkpoint and approve and preferences["snapshots"] else None
         workspace = WorkspaceReview(project_path, checkpoint)
         hooks = Hooks()
         hooks.callbacks.update({name: callbacks.copy() for name, callbacks in self.hooks.callbacks.items()})
@@ -109,7 +111,7 @@ class Agent:
                     raise
                 workspace.before = checkpoint.review_before
                 workspace.whole = True
-            if approval:
+            if approval and preferences["diff_baseline"]:
                 await workspace.capture(None)
             if coordinator:
                 planning = Planning(self.store, project_path, task)
@@ -120,7 +122,8 @@ class Agent:
             hooks_path = project_path / ".harness" / "hooks.json"
             if hooks_path.exists():
                 hook_tools = Tools(project_path, approval, event, self.store, self.store.settings("disabled_tools"),
-                                   workspace.capture, permission_mode=permission_mode)
+                                   workspace.capture if preferences["diff_baseline"] else None,
+                                   permission_mode=permission_mode)
 
                 async def run_hook_command(command, value, phase):
                     if reason == "cancelled":
@@ -140,7 +143,7 @@ class Agent:
                 await hooks.dispatch("SessionStart", payload.copy())
             except Exception as error:
                 event("hook_error", {"hook": "SessionStart", "name": "会话", "error": type(error).__name__})
-            mcp_connections = await discover_configured_mcp(self.store, event)
+            mcp_connections = await discover_configured_mcp(self.store, event) if preferences["mcp_enabled"] else {}
             submission = await hooks.dispatch("UserPromptSubmit", {"task": task, "project": project, "prompt": prompt})
             user_message = {"role": "user", "content": submission["prompt"]}
             user_id = self.store.add_message(task, user_message)
@@ -149,7 +152,7 @@ class Agent:
                                 approve=approval, run=run, hooks=hooks, workspace=workspace,
                                 permission_mode=permission_mode,
                                 mcp_connections=mcp_connections, coordinator=coordinator,
-                                cooperating_writer=cooperating_writer, **options)
+                                cooperating_writer=cooperating_writer, preferences=preferences, **options)
         except asyncio.CancelledError:
             status, reason = "已停止", "cancelled"
         except ContextLimit as error:
@@ -169,7 +172,7 @@ class Agent:
                     status, reason, detail = "已停止", "cancelled", ""
                 event("hook_error", {"hook": "SessionEnd", "name": "会话", "error": type(error).__name__})
             event("session_ended", dict(payload, status=status, reason=reason))
-            if approval:
+            if approval and preferences["diff_baseline"]:
                 try:
                     event("review", await workspace.result())
                 except OSError as error:
@@ -185,7 +188,7 @@ class Agent:
 
     async def run_task(self, task, project, config, secret, event, state, emit, user_id, user_message,
                        approve=None, direct=None, unattended=False, job_control=None, run=None, *, hooks, workspace,
-                       mcp_connections, coordinator=False, cooperating_writer=False,
+                       mcp_connections, preferences, coordinator=False, cooperating_writer=False,
                        permission_mode: PermissionMode = "ask", project_sources=(), free_conversation=False,
                        referenced_text="", images=(), steer=None):
         directory = (f"这是自由对话，独立工作目录为 {project}，无关联项目。" if free_conversation
@@ -197,6 +200,7 @@ class Agent:
                          + json.dumps(project_sources, ensure_ascii=False))
         project_rules, memory, memory_ids = project_context_sections(
             self.store, project, user_message["content"], config.context_tokens,
+            read_rules=preferences["project_rules"], search_memories=preferences["project_memory"],
         )
         if project_rules:
             identity += "\n\n" + project_rules
@@ -209,9 +213,10 @@ class Agent:
         material = "\n\n用户为本轮附加的上下文\n\n" + referenced_text if referenced_text else ""
         if material and (action == "/compact" or (action == "/goal" and name in ("status", "clear", ""))):
             raise ContextLimit("此命令不接收附件，请先移除附件或输入任务")
-        agents = {key: entry for key, entry in self.store.settings("agents").items() if entry["enabled"]}
+        agents = {key: entry for key, entry in self.store.settings("agents").items() if entry["enabled"]} if preferences["agents_enabled"] else {}
         tools = Tools(project, approve, event, self.store, self.store.settings("disabled_tools"),
-                      workspace.capture, hooks, permission_mode=permission_mode, http_client=self.client)
+                      workspace.capture if preferences["diff_baseline"] else None,
+                      hooks, permission_mode=permission_mode, http_client=self.client)
         capabilities = None
         if approve:
             register_mcp(tools, self.store, connections=mcp_connections)
@@ -278,7 +283,7 @@ class Agent:
                     allowed_tools.intersection_update(skill.requires_tools)
             else:
                 if not direct and action not in {"/agent", "/compact", "/goal"}:
-                    if matched := skills.match(user_message["content"], allowed_tools):
+                    if preferences["skills_auto"] and (matched := skills.match(user_message["content"], allowed_tools)):
                         skill, allowed_tools = matched
             if skill is not None:
                 skill_context = f"本轮 Skill · {skill.name}\n{await skills.load({'name': skill.name})}"
@@ -335,6 +340,7 @@ class Agent:
                         )
 
                     return await session.prepare(rules, model_schemas, config.context_tokens, summarize, event, force,
+                                                 compact_percent=preferences["compact_percent"],
                                                  save_checkpoint=save_checkpoint)
 
                 if action == "/compact":

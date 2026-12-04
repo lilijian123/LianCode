@@ -107,7 +107,10 @@ async def _serve(store, token, port, model, desktop=False):
         server = await service.start(port)
         async with server:
             host, bound_port = server.sockets[0].getsockname()
-            print(json.dumps({"host": host, "port": bound_port}), flush=True)
+            ready = {"host": host, "port": bound_port}
+            if desktop:
+                ready["status"] = "ready"
+            print(json.dumps(ready), flush=True)
             if bridge:
                 schedules = asyncio.create_task(bridge.poll_schedules(agent))
                 try:
@@ -150,6 +153,9 @@ def main():
             store.interrupt_transport_submissions()
             asyncio.run(_serve(store, token, args.port, args.model, args.desktop_bridge))
     except SessionWriterActive:
+        if args.desktop_bridge:
+            print(json.dumps({"status": "error", "code": "database_in_use",
+                              "message": "已有 LianCode 进程正在使用该数据库"}, ensure_ascii=True), flush=True)
         parser.error("已有 LianCode 进程正在使用该数据库")
     except KeyboardInterrupt:
         pass

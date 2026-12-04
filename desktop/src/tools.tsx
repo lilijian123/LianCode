@@ -154,7 +154,9 @@ export function ToolsPanel({view, project, task, model, active, events, request,
           <div className="select-field">项目权限<SelectMenu label="项目权限" value={tool.permission}
             disabled={!project || working} onChange={permission => void updateTool({permission})}
             options={[{value: '', label: '默认'}, {value: remote ? 'allow' : 'ask',
-              label: remote ? '允许并每次询问' : '每次询问'}, {value: 'deny', label: '拒绝'}]}/></div>
+              label: remote ? '允许并每次询问' : '每次询问'},
+              ...(['write_file', 'edit_file'].includes(tool.name) ? [{value: 'assist', label: '自动批准工作区内修改'}] : []),
+              {value: 'deny', label: '拒绝'}]}/></div>
           <details className="detail"><summary>参数定义</summary><pre className="tools-output">{JSON.stringify(tool.parameters, null, 2)}</pre></details>
           <EditAction label="调用工具">
             <form className="tools-form" onSubmit={invokeTool}>

@@ -1,0 +1,26 @@
+@property --sidebar-width {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 0px;
+}
+.window-shell {
+  --sidebar-width: 240px;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: 36px minmax(0, 1fr);
+  transition: --sidebar-width 160ms ease;
+}
+.window-shell[data-sidebar="rail"] {--sidebar-width: 48px;}
+.window-shell[data-view="settings"] {--sidebar-width: clamp(170px, 23vw, 228px);}
+.window-shell[data-view="startup"] {--sidebar-width: 0px;}
+.window-shell > .startup-screen {min-height: 0; overflow: auto;}
+.window-titlebar {display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr) auto; background: var(--bg-canvas); user-select: none;}
+.window-titlebar-left {background: var(--bg-sidebar); box-shadow: inset -1px 0 var(--border-subtle);}
+.window-titlebar-drag {display: flex; align-items: center; padding-inline: 10px; min-width: 0; color: var(--muted); font-size: 12px;}
+.window-titlebar-drag span {pointer-events: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}
+.window-titlebar-controls {display: flex;}
+.window-titlebar-controls button {display: grid; place-items: center; width: 46px; color: var(--text);}
+.window-titlebar-controls button:hover, .window-titlebar-controls button[data-snap-hover="true"] {background: var(--bg-hover);}
+.window-titlebar-controls button.window-titlebar-close:hover {background: var(--alert-bg); color: var(--alert);}
+.window-titlebar-controls button:focus-visible {outline-offset: -3px;}
+@media (prefers-reduced-motion: reduce) {.window-shell {transition: none;}}

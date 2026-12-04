@@ -38,7 +38,7 @@ type Message = {role: string; content?: string | null; origin?: string; thinking
 export type SessionInput = {id: string; kind: 'queue' | 'steer'; prompt: string};
 export type TaskBudget = {cost: string; currency: string; rounds: number};
 export type Snapshot = {task: Task; active: boolean; event_seq: number; messages: Message[]; message_ids?: number[];
-  inputs?: SessionInput[]; budget?: TaskBudget; approval: Approval | null};
+  inputs?: SessionInput[]; budget?: TaskBudget; run_budget?: TaskBudget; approval: Approval | null};
 export type SessionEvent = {seq: number; kind: string; data: unknown; run?: number | null};
 export type SessionView = {snapshot: Snapshot; events: SessionEvent[]};
 export type SessionFrame = SessionView & {ok: true; from_seq: number};
@@ -113,7 +113,7 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
       const turn = userTurns.get(reference.message);
       if (turn !== undefined) runTurns.set(reference.run, turn);
     }
-    if (event.kind === 'rollback_applied') rolledBack.add((event.data as {run: number}).run);
+    if (event.kind === 'rollback_applied' || event.kind === 'round_checkpoint_expired') rolledBack.add((event.data as {run: number}).run);
   }
   for (const {seq, kind, data, run} of events) {
     if (kind === 'transport_submitted') {

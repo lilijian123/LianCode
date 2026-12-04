@@ -12,7 +12,8 @@ import remarkGfm from 'remark-gfm';
 import { Inspector, ModelSettings } from './panels';
 import { ProviderSettings } from './providers';
 import { Onboarding } from './onboarding';
-import { WorkbenchPreferences } from './workbench-preferences';
+import { SettingsPage } from './settings-page';
+import type { SaveSetting, SettingsSection, SettingsValues } from './settings-page';
 import { ModelMetadata, modelOptionDetails } from './model-metadata';
 import { DropdownMenu, InfoPopover, MenuItems, Popover, SelectMenu } from './overlays';
 import type { Anchor } from './overlay-data';
@@ -33,6 +34,7 @@ import { toolActivitySummary } from './activity-data';
 import { ExtensionsPanel, MemoryPanel } from './extensions';
 import { ToolsPanel } from './tools';
 import { ThemeProvider, useTheme } from './theme';
+import { Titlebar } from './titlebar';
 import type { Pane } from './panels';
 import { buildConversation, commandHints, mergeSessionFrame } from './session';
 import { conversationMetrics, conversationModel, sessionSpend, spendingAlerts } from './conversation-metrics';
@@ -52,7 +54,7 @@ const errorLabels: Record<string, string> = {
   provider_storage_error: '无法保存供应商配置，请检查配置目录权限',
   invalid_model_catalog: '供应商返回的模型列表格式无法读取',
   workspace_storage_error: '无法写入工作区配置',
-  checkpoint_busy: '这个工作区正在执行任务，请在执行结束后回滚',
+  checkpoint_busy: '任务正在执行，请结束后再管理快照',
   vision_required: '当前模型未启用视觉，不支持图片。请切换到支持图片的模型。',
 };
 
@@ -65,13 +67,42 @@ type PermissionMode = keyof typeof permissionModes;
 type WorkspaceMenu = {point: Anchor; project: string; task?: Task};
 type WorkspaceAction = {kind: 'move' | 'delete' | 'delete-project'; project: string; task?: number; title: string};
 const noEvents: SessionEvent[] = [];
+const startupIcon = new URL('../src-tauri/icons/icon.png', import.meta.url).href;
 const managementItems = {extensions: '扩展', memory: '记忆', catalog: '工具', automation: '自动化', results: '工具结果'} as const;
 type ManagementPage = keyof typeof managementItems;
 const tokenCount = new Intl.NumberFormat('en', {notation: 'compact', maximumFractionDigits: 1});
 
+type Startup = {phase: 'booting' | 'connecting' | 'loading_data' | 'ready'} | {phase: 'error'; message: string};
+type ServiceLog = {op: string; code: string; time?: number; elapsed_ms?: number};
+
+type ServiceError = {ok: false; error: string; code?: string; message?: string; retryable?: boolean};
+
+class DesktopRequestError extends Error {
+  constructor(readonly code: string, message: string, readonly retryable = false) {
+    super(`${message}（${code}）`);
+  }
+}
+
+function desktopError(result: ServiceError) {
+  const code = result.code ?? result.error;
+  return new DesktopRequestError(code, result.message ?? errorLabels[code] ?? result.error, result.retryable);
+}
+
 async function request<T extends object = object>(operation: Record<string, unknown>) {
-  const result = await invoke<({ok: true} & T) | {ok: false; error: string}>('desktop_request', {request: operation});
-  if (!result.ok) throw new Error(errorLabels[result.error] ?? result.error);
+  const forward = () => invoke<({ok: true} & T) | ServiceError>('desktop_request', {request: operation});
+  let result;
+  try {
+    result = await forward();
+    if (!result.ok && result.code === 'database_busy' && result.retryable &&
+        ['workspace', 'settings_get', 'snapshot', 'provider_list'].includes(String(operation.op))) {
+      await new Promise(resolve => window.setTimeout(resolve, 180));
+      result = await forward();
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new DesktopRequestError('desktop_ipc', reason);
+  }
+  if (!result.ok) throw desktopError(result);
   return result;
 }
 
@@ -89,7 +120,9 @@ function App() {
   const [savingModel, setSavingModel] = useState(false);
   const [session, setSession] = useState<SessionView | null>(null);
   const [connected, setConnected] = useState(false);
-  const [startup, setStartup] = useState(0);
+  const [startup, setStartup] = useState<Startup>({phase: 'booting'});
+  const [startupAttempt, setStartupAttempt] = useState(0);
+  const [startupLog, setStartupLog] = useState<ServiceLog[] | null>(null);
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachmentError, setAttachmentError] = useState('');
@@ -104,11 +137,16 @@ function App() {
   const [openedFile, setOpenedFile] = useState<FilePreview | null>(null);
   const [pending, setPending] = useState<{task: number; id: string; prompt: string; previousTurns: number} | null>(null);
   const [requestError, setRequestError] = useState('');
+  const [retryConnection, setRetryConnection] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [pane, setPane] = useState<Pane | null>(null);
   const [transcript, setTranscript] = useState(false);
   const [settings, setSettings] = useState(false);
-  const [preferencesPage, setPreferencesPage] = useState<'search' | 'budget' | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+  const [preferences, setPreferences] = useState<SettingsValues | null>(null);
+  const [settingsSaved, setSettingsSaved] = useState(false);
+  const savedTimer = useRef(0);
+  const settingsReturn = useRef<{scroll: number; stick: boolean; focus: HTMLElement | null} | null>(null);
   const [legacySettings, setLegacySettings] = useState(false);
   const [commands, setCommands] = useState<CommandExtensions | null>(null);
   const [commandIndex, setCommandIndex] = useState(0);
@@ -134,22 +172,47 @@ function App() {
 
   function showError(error: unknown) {
     setRequestError(error instanceof Error ? error.message : String(error));
+    setRetryConnection(error instanceof DesktopRequestError && (error.retryable || error.code === 'result_unknown'));
   }
 
   useEffect(() => {
-    if (!connected || workspace) return;
-    let cancelled = false;
-    request<Workspace>({op: 'workspace'}).then(data => {
-      if (cancelled) return;
-      const current = data.current_project ?? data.projects[0] ?? FREE_PROJECT;
-      setWorkspace(data);
-      setProject(current);
-      setTask(data.selected_conversations[current] ?? null);
-    }).catch(error => {if (!cancelled) showError(error);});
-    return () => {cancelled = true;};
-  }, [connected, workspace, startup]);
+    let waiting = true;
+    const timeout = window.setTimeout(() => {
+      waiting = false;
+      setStartup(previous => previous.phase === 'ready' || previous.phase === 'error' ? previous : {
+        phase: 'error', message: previous.phase === 'loading_data'
+          ? '加载工作区超时（workspace_timeout）' : '本地服务尚未就绪（service_not_ready）',
+      });
+    }, 10_000);
 
+    async function bootstrap() {
+      setStartup({phase: 'connecting'});
+      try {
+        const readiness = await invoke<{ok: true} | ServiceError>('desktop_service_ready');
+        if (!waiting) return;
+        if (!readiness.ok) throw desktopError(readiness);
+        setStartup({phase: 'loading_data'});
+        const [data, result] = await Promise.all([
+          request<Workspace>({op: 'workspace'}), request<{settings: SettingsValues}>({op: 'settings_get'}),
+        ]);
+        if (!waiting) return;
+        setPreferences(result.settings);
+        setPermissionMode(result.settings.window_permission as PermissionMode);
+        const current = data.current_project ?? data.projects[0] ?? FREE_PROJECT;
+        setProject(current);
+        setTask(data.selected_conversations[current] ?? null);
+        setWorkspace(data);
+      } catch (error) {
+        if (waiting) setStartup({phase: 'error', message: error instanceof Error ? error.message : String(error)});
+      }
+    }
+    void bootstrap();
+    return () => {waiting = false; window.clearTimeout(timeout);};
+  }, [startupAttempt]);
+
+  const workspaceLoaded = workspace !== null;
   useEffect(() => {
+    if (!workspaceLoaded) return;
     let view: SessionView | null = null;
     let streamId: string | undefined;
     let timer: number;
@@ -165,7 +228,7 @@ function App() {
       closeStream();
       const id = crypto.randomUUID();
       streamId = id;
-      const channel = new Channel<SessionFrame | {ok: true} | {ok: false; error: string}>();
+      const channel = new Channel<SessionFrame | {ok: true} | ServiceError>();
       function reconnect() {
         if (streamId !== id) return;
         closeStream();
@@ -176,8 +239,18 @@ function App() {
       channel.onmessage = frame => {
         if (streamId !== id) return;
         if (!frame.ok) {
+          const error = desktopError(frame);
+          if (error.retryable) {
+            reconnect();
+            return;
+          }
           closeStream();
-          showError(errorLabels[frame.error] ?? frame.error);
+          if (error.code === 'task_not_found' && task !== null) {
+            setTask(null);
+          } else {
+            setStartup(previous => previous.phase === 'ready' ? previous : {phase: 'error', message: error.message});
+            showError(error);
+          }
           return;
         }
         if ('snapshot' in frame) {
@@ -208,13 +281,21 @@ function App() {
     setSession(null);
     connect();
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('liancode-reconnect', connect);
     return () => {
       closeStream();
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('liancode-reconnect', connect);
     };
-  }, [task]);
+  }, [task, workspaceLoaded]);
 
   const currentSession = session?.snapshot.task.id === task ? session : null;
+  useEffect(() => {
+    if (workspaceLoaded && (task === null || currentSession)) {
+      setStartup(previous => previous.phase === 'loading_data' ? {phase: 'ready'} : previous);
+    }
+  }, [workspaceLoaded, task, currentSession]);
+
   const events = currentSession?.events ?? noEvents;
   const changes = useMemo(() => roundChanges(events), [events]);
   const fileRevision = events.findLast(event => event.kind === 'review' || event.kind === 'rollback_applied'
@@ -231,7 +312,12 @@ function App() {
       ? new Intl.NumberFormat('zh-CN', {style: 'currency', currency, maximumFractionDigits: 8}).format(cost)
       : `${cost} ${currency}`).join('')
     + (spend.missing ? '*' : '') : spend.fees.size > 1 ? `${spend.fees.size} 币种` : '—';
-  const budgetAlerts = spendingAlerts(spend, currentSession?.snapshot.budget);
+  const lastRunStart = events.findLastIndex(event => event.kind === 'run_started' || event.kind === 'transport_submitted');
+  const budgetAlerts = [
+    ...spendingAlerts(spend, currentSession?.snapshot.budget).map(alert => `会话 · ${alert}`),
+    ...(lastRunStart < 0 ? [] : spendingAlerts(sessionSpend(events.slice(lastRunStart + 1)),
+      currentSession?.snapshot.run_budget).map(alert => `本次任务 · ${alert}`)),
+  ];
   const modelReady = Boolean(workspace?.has_usable_model ?? workspace?.models.length);
   const projectReady = Boolean(workspace?.current_project || workspace?.projects.length);
   const setup = Boolean(workspace && (!modelReady || !projectReady));
@@ -309,7 +395,12 @@ function App() {
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing) return;
-      const dialog = management || settings || preferencesPage || rename !== null || editor || workspaceAction || undo || editMessage || openedFile;
+      const dialog = management || settings || rename !== null || editor || workspaceAction || undo || editMessage || openedFile;
+      if ((event.ctrlKey || event.metaKey) && event.key === ',') {
+        event.preventDefault();
+        if (!event.repeat && workspace && (!dialog || settings && !management)) openSettings();
+        return;
+      }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         if (!event.repeat && workspace && !dialog) setPicker(value => !value);
@@ -325,13 +416,12 @@ function App() {
         else if (workspaceAction) setWorkspaceAction(null);
         else if (editMessage && !responding) setEditMessage(null);
         else if (openedFile) setOpenedFile(null);
-        else if (preferencesPage) setPreferencesPage(null);
         else if (undo && !responding) setUndo(null);
         else if (editor) setEditor(null);
         else if (commands) setCommands(null);
         else if (management) setManagement(null);
         else if (settings && legacySettings) setLegacySettings(false);
-        else if (settings) setSettings(false);
+        else if (settings) closeSettings();
         else if (picker) setPicker(false);
         else if (rename !== null) setRename(null);
         else if (active && task !== null && connected && !responding && !event.repeat) {
@@ -355,7 +445,7 @@ function App() {
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
   }, [commands, management, picker, settings, legacySettings, rename, project, submitting, transcript, task,
-    editor, workspaceAction, workspaceMenu, undo, responding, editMessage, openedFile, preferencesPage, workspace, active, connected]);
+    editor, workspaceAction, workspaceMenu, undo, responding, editMessage, openedFile, workspace, active, connected]);
 
   async function select(nextProject: string, nextTask: number | null) {
     setRequestError('');
@@ -402,9 +492,51 @@ function App() {
     window.requestAnimationFrame(() => composer.current?.focus());
   }
 
-  function openPreferences(page: 'search' | 'budget') {
+  function openSettings(section: SettingsSection = 'general') {
+    if (!settings) settingsReturn.current = {
+      scroll: conversation.current?.scrollTop ?? 0,
+      stick: stickToBottom.current,
+      focus: document.activeElement instanceof HTMLElement && !picker ? document.activeElement : composer.current,
+    };
+    setCommands(null);
+    setMention(null);
+    setWorkspaceMenu(null);
+    setPicker(false);
+    setSettingsSection(section);
+    setSettings(true);
+  }
+
+  function closeSettings() {
+    const previous = settingsReturn.current;
+    setLegacySettings(false);
     setSettings(false);
-    setPreferencesPage(page);
+    requestAnimationFrame(() => {
+      if (!previous) return;
+      if (conversation.current) conversation.current.scrollTop = previous.stick ? conversation.current.scrollHeight : previous.scroll;
+      stickToBottom.current = previous.stick;
+      if (previous.focus?.isConnected) previous.focus.focus({preventScroll: true});
+      else composer.current?.focus({preventScroll: true});
+    });
+  }
+
+  function indicateSaved() {
+    setSettingsSaved(true);
+    window.clearTimeout(savedTimer.current);
+    savedTimer.current = window.setTimeout(() => setSettingsSaved(false), 2200);
+  }
+
+  const saveSetting: SaveSetting = async (key, value) => {
+    await request({op: 'settings_save', key, value});
+    setPreferences(previous => previous && {...previous, [key]: value});
+    indicateSaved();
+  };
+
+  useEffect(() => {
+    document.documentElement.style.setProperty('--code-size', `${preferences?.code_size ?? 12}px`);
+  }, [preferences?.code_size]);
+
+  function openPreferences(page: 'search' | 'budget') {
+    openSettings(page === 'search' ? 'context' : 'automation');
   }
 
   async function saveProject(value: ProjectDetails) {
@@ -529,7 +661,7 @@ function App() {
         return true;
       }
       if (destination === null) {
-        const title = Array.from(text.split('\n')[0]).slice(0, 40).join('');
+        const title = preferences?.auto_title === false ? '新建对话' : Array.from(text.split('\n')[0]).slice(0, 40).join('');
         const {task: created} = await request<{task: Task}>({op: 'new_task', project, title});
         destination = created.id;
         setWorkspace(data => data && {...data, tasks: [created, ...data.tasks],
@@ -679,14 +811,14 @@ function App() {
       models: [...data.models.filter(value => value.name !== saved.name), saved], has_usable_model: true});
     if (task === null) setDraftModel(saved.name);
     setLegacySettings(false);
-    composer.current?.focus();
+    indicateSaved();
   }
 
   async function refreshModels() {
     const data = await request<Workspace>({op: 'workspace'});
     setWorkspace(previous => previous && {...previous, models: data.models, current_model: data.current_model,
       has_usable_model: data.has_usable_model});
-    if (task === null) setDraftModel(undefined);
+    if (task === null) setDraftModel(previous => data.models.some(item => item.name === previous) ? previous : undefined);
   }
 
   async function changeModel(value: string) {
@@ -730,7 +862,7 @@ function App() {
   const palette: Command[] = picker && workspace ? [
     ...(project && !submitting ? [{id: 'new', label: '新建对话', detail: 'Ctrl/Cmd + N',
       run: () => {void select(project, null); composer.current?.focus();}}] : []),
-    {id: 'settings', label: '打开设置', run: () => setSettings(true)},
+    {id: 'settings', label: '打开设置', run: () => openSettings()},
     {id: 'sidebar', label: '切换侧栏', detail: 'Ctrl/Cmd + B', run: () => setSidebar(value => !value)},
     ...sections.map(([id, label]) => ({id: `management:${id}`, label: `打开${label}`, run: () => setManagement(id)})),
     ...(project && project !== FREE_PROJECT ? [{id: 'files', label: '打开项目文件树',
@@ -750,7 +882,39 @@ function App() {
     })) : []),
   ] : [];
 
-  return <div className={`app ${sidebar ? '' : 'sidebar-hidden'} ${pane ? 'inspector-visible' : ''}`}>
+  if (startup.phase !== 'ready') {
+    return <div className="window-shell" data-view="startup"><Titlebar/>
+      <main className="startup-screen" aria-busy={startup.phase !== 'error'}>
+      <div className="startup-brand"><img src={startupIcon} width={36} height={36} alt=""/>LianCode</div>
+      {startup.phase === 'error' ? <>
+        <p role="alert">{startup.message}</p>
+        <div className="startup-actions">
+          <button className="primary-button" onClick={() => {
+            setWorkspace(null);
+            setSession(null);
+            setRequestError('');
+            setStartupLog(null);
+            setStartupAttempt(value => value + 1);
+          }}>重试连接</button>
+          <button className="secondary-button" onClick={() => {
+            void invoke<ServiceLog[]>('desktop_service_log').then(setStartupLog).catch(() =>
+              setStartupLog([{op: 'startup', code: 'log_unavailable'}]));
+          }}>查看日志</button>
+        </div>
+        {startupLog && <pre className="startup-log" aria-label="启动日志">{startupLog.length ? startupLog.map(entry =>
+          `${entry.time ? new Date(entry.time * 1000).toLocaleTimeString() + '  ' : ''}${entry.op}  ${entry.code}${entry.elapsed_ms === undefined ? '' : `  ${entry.elapsed_ms} ms`}`).join('\n')
+          : '本地服务仍在等待就绪。'}</pre>}
+      </> : <>
+        <div className="startup-spinner" aria-hidden="true"/>
+        <p role="status">{startup.phase === 'booting' ? '正在启动应用…' : startup.phase === 'connecting'
+          ? '正在启动本地服务…' : '正在加载工作区…'}</p>
+      </>}
+    </main></div>;
+  }
+
+  return <div className="window-shell" data-view={settings ? 'settings' : 'workbench'} data-sidebar={sidebar ? 'wide' : 'rail'}>
+    <Titlebar/>
+    <div hidden={settings} data-density={preferences?.density} className={`app ${sidebar ? '' : 'sidebar-hidden'} ${pane ? 'inspector-visible' : ''}`}>
     {sidebar ? <aside className="sidebar" aria-label="项目与对话">
       <div className="brand">
         <span className="brand-icon"><Code2 size={19} strokeWidth={2.1}/></span><span>LianCode</span>
@@ -771,7 +935,7 @@ function App() {
           projectMenu={openWorkspaceMenu} taskMenu={(event, item) => openWorkspaceMenu(event, item.project, item)}/>}
       </nav>
       <div className="sidebar-footer">
-        <button className="settings-button" onClick={() => setSettings(true)} disabled={!workspace}><Settings size={16}/> 设置</button>
+        <button className="settings-button" onClick={() => openSettings()} disabled={!workspace}><Settings size={16}/> 设置</button>
         {workspace && managementMenu}
         <button className="icon-button" aria-label={`切换${nextLabel}主题`}
           title={`切换${nextLabel}主题`} onClick={() => setTheme(nextTheme)}>{nextTheme === 'dark' ? <Moon size={17}/> : <Sun size={17}/>}</button>
@@ -785,7 +949,7 @@ function App() {
       <div className="rail-footer">
         {workspace && managementMenu}
         <button className="icon-button" title="设置" aria-label="设置" disabled={!workspace}
-          onClick={() => setSettings(true)}><Settings size={18}/></button>
+          onClick={() => openSettings()}><Settings size={18}/></button>
         <button className="icon-button" title={`切换${nextLabel}主题`} aria-label={`切换${nextLabel}主题`}
           onClick={() => setTheme(nextTheme)}>{nextTheme === 'dark' ? <Moon size={18}/> : <Sun size={18}/>}</button>
       </div>
@@ -815,11 +979,11 @@ function App() {
         stickToBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
       }}>
         {setup && <Onboarding request={request} modelReady={modelReady} projectReady={projectReady} refresh={refreshModels}
-          pick={() => initializeWorkspace(false)} free={() => initializeWorkspace(true)} advanced={() => setSettings(true)}/>}
+          pick={() => initializeWorkspace(false)} free={() => initializeWorkspace(true)} advanced={() => openSettings('providers')}/>}
         {empty && !setup && <section className="welcome">
           <h1>{project === FREE_PROJECT ? '自由对话' : project ? '新建对话' : '打开工作台'}</h1>
           {!project && workspace && <button className="primary-button" onClick={() => void addProject()}><FolderPlus size={16}/> 添加项目</button>}
-          {project && !model && <button className="primary-button" onClick={() => setSettings(true)}><Settings size={16}/> 配置模型</button>}
+          {project && !model && <button className="primary-button" onClick={() => openSettings('providers')}><Settings size={16}/> 配置模型</button>}
         </section>}
         {!empty && <div className="turns">
           {turns.map((turn, index) => <section className="turn" key={turn.userId ?? index}>
@@ -891,10 +1055,15 @@ function App() {
               onClick={() => void send('请从已保存的会话和任务状态继续上次中断的工作。先检查工具回执、工作区改动和团队状态，再决定后续操作。不要直接重复结果未知的操作。')}>恢复任务</button>
           </div>}
           {requestError && <div className="alert" role="alert"><CircleAlert size={15}/>
-            <InfoPopover label="请求错误详情" trigger="请求失败" side="up">{requestError}</InfoPopover>
-            {workspace
-              ? <button className="icon-button" aria-label="关闭提示" onClick={() => setRequestError('')}><X size={16}/></button>
-              : <button className="secondary-button" onClick={() => {setRequestError(''); setStartup(value => value + 1);}}>重试</button>}
+            <span>{requestError}</span>
+            {workspace && retryConnection && <button className="secondary-button" onClick={() => {
+              void request<Workspace>({op: 'workspace'}).then(data => {
+                setWorkspace(data);
+                window.dispatchEvent(new Event('liancode-reconnect'));
+                setRequestError('');
+              }).catch(showError);
+            }}>{requestError.includes('result_unknown') ? '核对状态' : '重试连接'}</button>}
+            <button className="icon-button" aria-label="关闭提示" onClick={() => setRequestError('')}><X size={16}/></button>
           </div>}
           {lastError && lastError.seq > recentInput && !requestError &&
             <div className="alert" role="status"><InfoPopover label="执行错误" trigger="执行失败" side="up">
@@ -1019,7 +1188,7 @@ function App() {
                 options={workspace.models.map(item => ({value: item.name, label: item.name.startsWith('provider:') ? item.model : item.name,
                   detail: item.name.startsWith('provider:') ? `${new URL(item.endpoint).hostname} · ${modelOptionDetails(item)}`
                     : modelOptionDetails(item)}))}/>
-                : <button className="model-select overlay-trigger" type="button" disabled={!workspace} onClick={() => setSettings(true)}>
+                : <button className="model-select overlay-trigger" type="button" disabled={!workspace} onClick={() => openSettings('providers')}>
                   <Code2 size={15}/> 选择模型 <ChevronDown size={13}/></button>}
               <SelectMenu label="此窗口的权限档位" className={`model-select permission-select permission-${permissionMode}`}
                 side="up" value={permissionMode} disabled={submitting} icon={<PermissionIcon size={16}/>}
@@ -1080,19 +1249,6 @@ function App() {
       files={project && project !== FREE_PROJECT ? <ProjectFiles key={project} project={project} request={request}
         changes={changes} revision={fileRevision} open={path => void openProjectFile(path)}/>
         : <p className="muted">打开本地项目后可查看项目文件。</p>}/>}
-    {management === 'extensions' && <ExtensionsPanel project={project || null} task={task} request={request} close={() => setManagement(null)}/>}
-    {management === 'memory' && project && <MemoryPanel project={project} request={request} close={() => setManagement(null)}/>}
-    {(management === 'catalog' || management === 'results' || management === 'automation') && project &&
-      <ToolsPanel view={management} project={project} task={task} model={model} active={active || submitting} events={events}
-        request={request} submit={send} close={() => setManagement(null)}/>}
-    {settings && workspace && (!legacySettings ? <ProviderSettings request={request} running={active} fallbackModels={workspace.models}
-      refresh={refreshModels} close={() => setSettings(false)} legacy={() => setLegacySettings(true)} openPreferences={openPreferences}/>
-      : <ModelSettings models={workspace.models.filter(item => !item.name.startsWith('provider:'))} current={model} save={saveModel}
-      fallbackModels={workspace.models}
-      test={async (config, secret, clear) => (await request<{message: string}>({op: 'test_model', ...modelArgs(config, secret, clear)})).message}
-      close={() => setLegacySettings(false)}/>)}
-    {preferencesPage && <WorkbenchPreferences key={preferencesPage} page={preferencesPage} task={task} request={request}
-      close={() => setPreferencesPage(null)}/>}
     {picker && workspace && <CommandPalette commands={palette} close={() => setPicker(false)}/>}
     {rename !== null && <div className="modal-backdrop">
       <form className="modal rename-modal" role="dialog" aria-modal="true" aria-labelledby="rename-title"
@@ -1181,6 +1337,24 @@ function App() {
       <footer className="modal-actions"><button className="secondary-button" type="button" onClick={() => setWorkspaceAction(null)}>取消</button>
         <button className="primary-button" disabled={responding || (workspaceAction.kind === 'move' && moveTarget === workspaceAction.project)}>确认</button></footer>
     </form></div>}
+  </div>
+    {settings && workspace && <SettingsPage section={settingsSection} navigate={next => {
+      setLegacySettings(false);
+      setSettingsSection(next);
+    }} close={closeSettings} values={preferences} save={saveSetting} saved={settingsSaved} onSaved={indicateSaved}
+      request={request} project={project} task={task} busyTasks={active || submitting}
+      openExtensions={() => setManagement('extensions')} openTools={() => setManagement('catalog')}
+      providers={!legacySettings ? <ProviderSettings request={request} running={active} fallbackModels={workspace.models}
+        refresh={refreshModels} legacy={() => setLegacySettings(true)} onSaved={indicateSaved}/>
+        : <ModelSettings models={workspace.models.filter(item => !item.name.startsWith('provider:'))} current={model}
+          save={saveModel} fallbackModels={workspace.models}
+          test={async (config, secret, clear) => (await request<{message: string}>({op: 'test_model', ...modelArgs(config, secret, clear)})).message}
+          close={() => setLegacySettings(false)}/>}/>}
+    {management === 'extensions' && <ExtensionsPanel project={project || null} task={task} request={request} close={() => setManagement(null)}/>}
+    {management === 'memory' && project && <MemoryPanel project={project} request={request} close={() => setManagement(null)}/>}
+    {(management === 'catalog' || management === 'results' || management === 'automation') && project &&
+      <ToolsPanel view={management} project={project} task={task} model={model} active={active || submitting} events={events}
+        request={request} submit={send} close={() => setManagement(null)}/>}
   </div>;
 }
 

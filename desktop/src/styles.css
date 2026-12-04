@@ -1,102 +1,4 @@
-:root {
-  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
-  font-size: 14px;
-  color: var(--text);
-  background: var(--bg-canvas);
-}
-
-:root[data-theme="light"] {
-  --bg-popover: rgb(250 251 253);
-  --bg-hover: rgb(235 240 247);
-  color-scheme: light;
-  --bg-canvas: rgb(255 255 255);
-  --bg-sidebar: rgb(245 247 250);
-  --bg-raised: rgb(255 255 255);
-  --bg-surface: rgb(237 241 247);
-  --border-subtle: rgb(229 229 229);
-  --border-strong: rgb(212 217 224);
-  --text: rgb(26 26 26);
-  --muted: rgb(82 96 115);
-  --faint: rgb(101 114 133);
-  --accent: rgb(37 99 235);
-  --accent-hover: rgb(29 78 216);
-  --accent-text: rgb(255 255 255);
-  --bg-active: rgb(232 240 255);
-  --border-focus: rgb(107 131 183);
-  --border-accent: rgb(193 213 252);
-  --mark: rgb(229 237 252);
-  --success: rgb(36 112 87);
-  --warning: rgb(151 88 22);
-  --alert: rgb(161 59 48);
-  --warning-bg: rgb(255 245 231);
-  --alert-bg: rgb(255 240 236);
-  --shadow: 0 5px 25px rgb(24 43 76 / 0.0627);
-  --shadow-popover: 0 18px 60px rgb(24 43 76 / 0.2078);
-  --bg-scrim: rgb(25 37 58 / 0.3098);
-}
-
-:root[data-theme="warm"] {
-  --bg-popover: rgb(247 243 232);
-  --bg-hover: rgb(238 228 214);
-  color-scheme: light;
-  --bg-canvas: rgb(250 249 245);
-  --bg-sidebar: rgb(244 241 233);
-  --bg-raised: rgb(255 254 250);
-  --bg-surface: rgb(239 237 228);
-  --border-subtle: rgb(232 230 220);
-  --border-strong: rgb(219 213 199);
-  --text: rgb(26 26 26);
-  --muted: rgb(98 93 81);
-  --faint: rgb(108 101 87);
-  --accent: rgb(218 119 86);
-  --accent-hover: rgb(227 138 108);
-  --accent-text: rgb(39 21 14);
-  --bg-active: rgb(248 231 222);
-  --border-focus: rgb(160 107 84);
-  --border-accent: rgb(239 209 194);
-  --mark: rgb(246 230 218);
-  --success: rgb(36 112 87);
-  --warning: rgb(151 88 22);
-  --alert: rgb(161 59 48);
-  --warning-bg: rgb(255 245 231);
-  --alert-bg: rgb(255 240 236);
-  --shadow: 0 5px 25px rgb(68 37 12 / 0.0706);
-  --shadow-popover: 0 18px 60px rgb(68 37 12 / 0.2078);
-  --bg-scrim: rgb(56 37 19 / 0.3098);
-}
-
-:root[data-theme="dark"] {
-  --bg-popover: rgb(40 40 42);
-  --bg-hover: rgb(51 47 46);
-  color-scheme: dark;
-  --bg-canvas: rgb(26 26 26);
-  --bg-sidebar: rgb(32 32 32);
-  --bg-raised: rgb(36 36 36);
-  --bg-surface: rgb(41 41 41);
-  --border-subtle: rgb(51 51 51);
-  --border-strong: rgb(69 69 69);
-  --text: rgb(229 229 229);
-  --muted: rgb(183 180 176);
-  --faint: rgb(166 162 159);
-  --accent: rgb(218 119 86);
-  --accent-hover: rgb(239 161 134);
-  --accent-text: rgb(36 18 11);
-  --bg-active: rgb(65 44 36);
-  --border-focus: rgb(181 116 94);
-  --border-accent: rgb(103 68 56);
-  --mark: rgb(67 46 38);
-  --success: rgb(117 201 166);
-  --warning: rgb(239 188 119);
-  --alert: rgb(240 165 149);
-  --warning-bg: rgb(57 45 37);
-  --alert-bg: rgb(64 44 45);
-  --shadow: 0 5px 25px rgb(8 8 8 / 0.3333);
-  --shadow-popover: 0 18px 60px rgb(8 8 8 / 0.5686);
-  --bg-scrim: rgb(8 8 8 / 0.4588);
-}
-
 * {box-sizing: border-box;}
-body {margin: 0;}
 button, input, textarea {font: inherit;}
 button {cursor: pointer; color: inherit;}
 button:disabled {cursor: default; opacity: .55;}
@@ -109,20 +11,18 @@ button {background: none;}
 button svg, label svg, summary svg {flex-shrink: 0;}
 kbd, code, pre {
   font-family: "Cascadia Code", "Consolas", "Microsoft YaHei UI", monospace;
-  font-size: 12px;
 }
+kbd {font-size: 12px;}
+code, pre {font-size: var(--code-size, 12px);}
 p, h1, h2 {margin: 0;}
 .muted {color: var(--muted);}
 
 .app {
-  --sidebar-width: 240px;
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-  height: 100vh;
-  height: 100dvh;
+  height: 100%;
   overflow: hidden;
 }
-.app.sidebar-hidden {--sidebar-width: 48px;}
 .app.inspector-visible {grid-template-columns: var(--sidebar-width) minmax(0, 1fr) clamp(252px, 27vw, 370px);}
 .sidebar {
   min-height: 0;
@@ -600,8 +500,6 @@ p, h1, h2 {margin: 0;}
 .command-results button[aria-selected="true"] {background: var(--bg-active);}
 .picker-results span {min-width: 0; overflow-wrap: anywhere;}
 .picker-results small {margin-left: auto; color: var(--muted); text-align: right;}
-.theme-settings {padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border-subtle);}
-.theme-settings h3, .settings-section-title {margin: 0 0 8px; font-size: 13px;}
 .theme-options {display: flex; flex-wrap: wrap; gap: 6px;}
 .theme-options button {border: 1px solid var(--border-subtle); border-radius: 7px; padding: 6px 13px;}
 .theme-options button:hover {background: var(--bg-surface);}

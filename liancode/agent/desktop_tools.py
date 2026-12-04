@@ -87,7 +87,8 @@ def desktop_tools_operation(store, operation, request, *, providers=None):
         else:
             permission = request.get("permission")
             ask = "allow" if entry.source.startswith("MCP/") else "ask"
-            if not project or permission not in ("", ask, "deny"):
+            options = ("", ask, "deny", "assist") if name in ("write_file", "edit_file") else ("", ask, "deny")
+            if not project or permission not in options:
                 raise ValueError("项目工具权限无效")
             if permission:
                 store.save(category, name, permission)

@@ -383,6 +383,19 @@ class Store:
         rows = self._query("SELECT body FROM settings WHERE category='round_checkpoints' AND name=?", (str(run),))
         return json.loads(rows[0]["body"]) if rows else None
 
+    def diagnostic_events(self):
+        return [dict(row) for row in self._query("""
+            SELECT time,kind FROM events
+            WHERE kind IN ('sidecar_work_interrupted','recovery_uncertain_tool','hook_error','review_error','model_fallback','search_diagnostic')
+            ORDER BY id DESC LIMIT 20
+        """)]
+
+    def expire_round_checkpoint(self, run):
+        with closing(self.connect()) as db, db:
+            db.execute("DELETE FROM settings WHERE category='round_checkpoints' AND name=?", (str(run),))
+            db.execute("""INSERT INTO events(task,run,kind,body)
+                          SELECT task,id,'round_checkpoint_expired',json_object('run',id) FROM runs WHERE id=?""", (run,))
+
     def save(self, category, name, data):
         self._query("INSERT OR REPLACE INTO settings VALUES(?,?,?)",
                     (category, name, json.dumps(data, ensure_ascii=False)))

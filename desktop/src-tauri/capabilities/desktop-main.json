@@ -3,6 +3,10 @@
   "identifier": "desktop-main",
   "description": "LianCode 本地桌面窗口",
   "windows": ["main", "workbench-*"],
-  "permissions": ["allow-desktop-request", "allow-desktop-session-stream", "allow-desktop-stop-stream",
-    "allow-pick-project", "allow-open-workbench-window"]
+  "permissions": ["allow-desktop-request", "allow-desktop-service-ready", "allow-desktop-service-log", "allow-desktop-session-stream", "allow-desktop-stop-stream",
+    "allow-pick-project", "allow-open-workbench-window", "allow-save-diagnostics", "core:app:allow-version",
+    "allow-window-drag-threshold", "allow-begin-window-drag", "allow-snap-button-owner",
+    "core:event:allow-listen", "core:event:allow-unlisten", "allow-show-prepared-window",
+    "core:window:allow-close", "core:window:allow-minimize", "core:window:allow-is-maximized",
+    "core:window:allow-toggle-maximize", "core:window:allow-internal-toggle-maximize", "core:window:allow-start-dragging"]
 }

@@ -356,6 +356,8 @@ class Tools:
                 return run
 
             mode = self.permission_mode
+            if mode == "ask" and file_approval and self.policy.rules.get(name) == "assist":
+                mode = "assist"
             if mode != "ask" and self.approve is not None and not ask_each_time:
                 relative = path.relative_to(self.project) if path is not None else None
                 if mode == "full" or (scope is not None and relative.parts

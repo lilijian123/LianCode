@@ -8,7 +8,6 @@ import type { Model, SessionEvent } from './session';
 import { sessionSpend } from './conversation-metrics';
 import type { conversationMetrics } from './conversation-metrics';
 import {CapabilitySettings, ModelMetadata, PricingChoice} from './model-metadata';
-import { ThemeSettings } from './theme';
 
 export { toolStatus } from './activity';
 
@@ -101,14 +100,10 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
     }
   }
 
-  return <div className="modal-backdrop" onMouseDown={event => {if (event.target === event.currentTarget && !busy) close();}}>
-    <section className="modal" role="dialog" aria-modal="true" aria-labelledby="model-settings-title">
-      <header className="modal-header">
-        <div><h2 id="model-settings-title">旧连接</h2></div>
-        <button type="button" className="icon-button" aria-label="关闭模型设置" onClick={close} disabled={busy}><X size={19}/></button>
+  return <section className="settings-card connection-form" aria-labelledby="model-settings-title">
+      <header className="modal-header"><h2 id="model-settings-title">旧模型连接</h2>
+        <button type="button" className="secondary-button" onClick={close} disabled={busy}>返回供应商</button>
       </header>
-      <ThemeSettings/>
-      <h3 className="settings-section-title">模型连接</h3>
       <div className="model-list">
         {models.map(model => <button key={model.name} type="button" className={model.name === config.name ? 'selected' : ''} disabled={busy} onClick={() => select(model)}>
           {model.name}<ModelMetadata model={model}/></button>)}
@@ -162,6 +157,5 @@ export function ModelSettings({models, fallbackModels, current, save, test, clos
           <button type="submit" value="save" className="primary-button" disabled={busy}>{busy ? '处理中…' : '保存连接'}</button>
         </footer>
       </form>}
-    </section>
-  </div>;
+    </section>;
 }

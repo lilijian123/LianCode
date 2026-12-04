@@ -1,20 +1,61 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod window_drag;
+use window_drag::{begin_window_drag, snap_button_owner, window_drag_threshold};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::{Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct ServiceStatus {
+    address: Option<SocketAddr>,
+    error: Option<Value>,
+    log: VecDeque<Value>,
+}
+
+impl ServiceStatus {
+    fn record(&mut self, operation: &str, code: &str, elapsed: Duration) {
+        if self.log.len() >= 40 {
+            self.log.pop_front();
+        }
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+        self.log.push_back(json!({"time": timestamp, "op": operation, "code": code,
+                                  "elapsed_ms": elapsed.as_millis() as u64}));
+    }
+}
+
+fn failure(code: &str, message: &str, retryable: bool) -> Value {
+    json!({"ok": false, "error": code, "code": code, "message": message, "retryable": retryable})
+}
+
+fn diagnostic_code(response: &Value) -> &str {
+    response["code"].as_str().or_else(|| response["error"].as_str())
+        .filter(|code| !code.is_empty() && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'))
+        .unwrap_or("request_error")
+}
+
+fn safe_to_replay(request: &Value) -> bool {
+    let operation = request["op"].as_str().unwrap_or_default();
+    matches!(operation, "workspace" | "settings_get" | "list_tasks" | "snapshot" | "events"
+        | "provider_list" | "list_extensions" | "list_memory" | "tool_catalog" | "automation"
+        | "project_files" | "project_file" | "context_search" | "read_project_file"
+        | "runtime_info" | "search_get" | "budget_get" | "rollback_preview")
+        || operation == "submit" && request["request_id"].as_str().is_some_and(|id| !id.is_empty())
+}
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
@@ -49,8 +90,63 @@ impl Drop for SidecarProcess {
     }
 }
 
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn waits_for_ready_and_reconnects_after_a_dropped_read() {
+        check_reconnect("snapshot", 2, true);
+    }
+
+    #[test]
+    fn does_not_repeat_a_mutation_after_a_lost_reply() {
+        check_reconnect("new_task", 1, false);
+    }
+
+    #[test]
+    fn bridge_error_text_is_not_used_as_a_log_code() {
+        assert_eq!(diagnostic_code(&json!({"error": "Denied: C:/private/file"})), "request_error");
+        assert_eq!(diagnostic_code(&json!({"error": "database_busy"})), "database_busy");
+    }
+
+    fn check_reconnect(operation: &'static str, attempts: usize, succeeds: bool) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = Arc::new((Mutex::new(ServiceStatus::default()), Condvar::new()));
+        let endpoint = Arc::clone(&status);
+        let server = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            endpoint.0.lock().unwrap().address = Some(address);
+            endpoint.1.notify_all();
+            for index in 0..attempts {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = BufReader::new(socket);
+                assert_eq!(Sidecar::read_frame(&mut reader).unwrap()["op"], "auth");
+                writeln!(reader.get_mut(), "{{\"ok\":true}}").unwrap();
+                assert_eq!(Sidecar::read_frame(&mut reader).unwrap()["op"], operation);
+                if index > 0 {
+                    writeln!(reader.get_mut(), "{{\"ok\":true}}").unwrap();
+                }
+            }
+        });
+        let service = Sidecar {
+            status, token: "test".into(), stop: Mutex::new(None), supervisor: Mutex::new(None),
+            streams: Mutex::default(), picked_projects: Mutex::default(),
+        };
+        let response = service.request("main", json!({"op": operation})).unwrap();
+        assert_eq!(response["ok"], succeeds);
+        if !succeeds {
+            assert_eq!(response["code"], "result_unknown");
+        }
+        server.join().unwrap();
+    }
+}
+
 struct Sidecar {
-    address: Arc<Mutex<Option<SocketAddr>>>,
+    status: Arc<(Mutex<ServiceStatus>, Condvar)>,
     token: String,
     stop: Mutex<Option<mpsc::Sender<()>>>,
     supervisor: Mutex<Option<thread::JoinHandle<()>>>,
@@ -120,37 +216,57 @@ impl Sidecar {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let address = Arc::new(Mutex::new(None));
+        let status = Arc::new((Mutex::new(ServiceStatus::default()), Condvar::new()));
         let (stop, shutdown) = mpsc::channel();
-        let endpoint = Arc::clone(&address);
+        let endpoint = Arc::clone(&status);
         let heartbeat_token = token.clone();
         let supervisor = thread::spawn(move || {
             let mut delay = Duration::from_millis(250);
             loop {
-                if let Ok((address, mut process)) = Self::launch(&mut command, &shutdown) {
-                    *endpoint.lock().unwrap() = Some(address);
-                    let mut misses = 0;
-                    while matches!(shutdown.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout)) {
-                        if !matches!(process.0.try_wait(), Ok(None)) {
-                            break;
+                let began = Instant::now();
+                match Self::launch(&mut command, &shutdown) {
+                    Ok((address, mut process)) => {
+                        {
+                            let mut state = endpoint.0.lock().unwrap();
+                            state.address = Some(address);
+                            state.error = None;
+                            state.record("startup", "ready", began.elapsed());
                         }
-                        let alive = Self::connect(address, &heartbeat_token, Duration::from_secs(3))
-                            .and_then(|mut reader| Self::exchange(&mut reader, &json!({"op": "ping"})))
-                            .is_ok_and(|response| response["ok"] == true);
-                        if alive {
-                            misses = 0;
-                            delay = Duration::from_millis(250);
-                        } else {
-                            misses += 1;
-                            if misses == 2 {
+                        endpoint.1.notify_all();
+                        let mut misses = 0;
+                        while matches!(shutdown.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Timeout)) {
+                            if !matches!(process.0.try_wait(), Ok(None)) {
                                 break;
                             }
+                            let alive = Self::connect(address, &heartbeat_token, Duration::from_secs(3))
+                                .and_then(|mut reader| Self::exchange(&mut reader, &json!({"op": "ping"})))
+                                .is_ok_and(|response| response["ok"] == true);
+                            if alive {
+                                misses = 0;
+                                delay = Duration::from_millis(250);
+                            } else {
+                                misses += 1;
+                                if misses == 2 {
+                                    break;
+                                }
+                            }
+                        }
+                        {
+                            let mut state = endpoint.0.lock().unwrap();
+                            state.address = None;
+                            state.record("heartbeat", "connection_lost", began.elapsed());
+                        }
+                        endpoint.1.notify_all();
+                        drop(process);
+                        if !matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                            return;
                         }
                     }
-                    *endpoint.lock().unwrap() = None;
-                    drop(process);
-                    if !matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                        return;
+                    Err(error) => {
+                        let mut state = endpoint.0.lock().unwrap();
+                        state.record("startup", error["code"].as_str().unwrap_or("startup_failed"), began.elapsed());
+                        state.error = Some(error);
+                        endpoint.1.notify_all();
                     }
                 }
                 if !matches!(shutdown.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Timeout)) {
@@ -160,7 +276,7 @@ impl Sidecar {
             }
         });
         Ok(Self {
-            address,
+            status,
             token,
             stop: Mutex::new(Some(stop)),
             supervisor: Mutex::new(Some(supervisor)),
@@ -169,8 +285,8 @@ impl Sidecar {
         })
     }
 
-    fn launch(command: &mut Command, shutdown: &mpsc::Receiver<()>) -> Result<(SocketAddr, SidecarProcess), String> {
-        let child = command.spawn().map_err(|error| format!("无法启动 Python：{error}"))?;
+    fn launch(command: &mut Command, shutdown: &mpsc::Receiver<()>) -> Result<(SocketAddr, SidecarProcess), Value> {
+        let child = command.spawn().map_err(|_| failure("python_launch_failed", "无法启动 Python，请检查内置运行时或开发环境", true))?;
         let mut process = SidecarProcess(child);
         let stdout = process.0.stdout.take().expect("sidecar stdout is piped");
         let (ready, startup) = mpsc::sync_channel(1);
@@ -182,20 +298,24 @@ impl Sidecar {
         let deadline = Instant::now() + Duration::from_secs(30);
         let line = loop {
             match startup.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => break line.map_err(|error| error.to_string())?,
+                Ok(line) => break line.map_err(|_| failure("startup_io_error", "读取本地服务就绪信号失败", true))?,
                 Err(mpsc::RecvTimeoutError::Timeout)
                     if Instant::now() < deadline && matches!(shutdown.try_recv(), Err(mpsc::TryRecvError::Empty)) => {}
-                _ => return Err("本机会话服务启动中断或超时".into()),
+                _ => return Err(failure("startup_timeout", "本地服务启动中断或超时", true)),
             }
         };
         let endpoint: Value = serde_json::from_str(&line).map_err(|_| {
-            "无法启动本机会话服务，请检查 Python 环境和数据库是否被占用".to_string()
+            failure("startup_failed", "本地服务在就绪前退出，请检查 Python 环境和数据库", true)
         })?;
+        if endpoint["status"] == "error" {
+            return Err(failure(endpoint["code"].as_str().unwrap_or("startup_failed"),
+                endpoint["message"].as_str().unwrap_or("本地服务启动失败"), true));
+        }
         let port = endpoint["port"]
             .as_u64()
             .and_then(|port| u16::try_from(port).ok())
-            .filter(|port| *port != 0 && endpoint["host"] == "127.0.0.1")
-            .ok_or_else(|| "本机会话服务返回了无效端口".to_string())?;
+            .filter(|port| *port != 0 && endpoint["host"] == "127.0.0.1" && endpoint["status"] == "ready")
+            .ok_or_else(|| failure("invalid_ready", "本地服务返回了无效的就绪信号", true))?;
 
         Ok(((Ipv4Addr::LOCALHOST, port).into(), process))
     }
@@ -225,14 +345,21 @@ impl Sidecar {
         Ok(serde_json::from_str(&response)?)
     }
 
-    fn address(&self) -> std::io::Result<SocketAddr> {
-        self.address.lock().unwrap().ok_or_else(|| std::io::Error::other("正在重连本机会话服务"))
+    fn address(&self, deadline: Instant) -> Result<SocketAddr, Value> {
+        let state = self.status.0.lock().unwrap();
+        let (state, _) = self.status.1.wait_timeout_while(state,
+            deadline.saturating_duration_since(Instant::now()), |state| state.address.is_none()
+                && state.error.is_none()).unwrap();
+        state.address.ok_or_else(|| state.error.clone().unwrap_or_else(||
+            failure("service_not_ready", "本地服务尚未就绪", true)))
     }
 
     fn stream(&self, key: &(String, String), task: Option<u64>, last_seq: u64,
               channel: tauri::ipc::Channel<Value>) -> Result<(), String> {
         let result = (|| -> std::io::Result<()> {
-            let mut reader = Self::connect(self.address()?, &self.token, IO_TIMEOUT)?;
+            let address = self.address(Instant::now() + STARTUP_TIMEOUT)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let mut reader = Self::connect(address, &self.token, IO_TIMEOUT)?;
             {
                 let mut streams = self.streams.lock().unwrap();
                 let Some(socket) = streams.get_mut(key) else {
@@ -282,7 +409,8 @@ impl Sidecar {
             | "update_project" | "delete_project" | "move_task" | "delete_task"
             | "rollback_preview" | "rollback_apply" | "context_search" | "branch"
             | "queue" | "steer" | "queue_next" | "read_project_file" => {}
-            "search_get" | "search_save" | "search_test" | "budget_get" | "budget_save" => {}
+            "search_get" | "search_save" | "search_test" | "budget_get" | "budget_save"
+            | "settings_get" | "settings_save" | "runtime_info" | "open_storage" | "snapshot_cleanup" => {}
             "project_files" | "project_file" | "project_file_open" => {}
             "add_project" => {
                 let picked = self.picked_projects.lock().expect("project picker lock poisoned");
@@ -296,15 +424,58 @@ impl Sidecar {
             _ => return Err("未知的本机会话操作".into()),
         }
 
-        let result = (|| -> std::io::Result<Value> {
-            let mut reader = Self::connect(self.address()?, &self.token, IO_TIMEOUT)?;
-            if matches!(operation, "test_model" | "test_mcp" | "provider_test" | "provider_discover"
-                | "rollback_preview" | "rollback_apply" | "search_test" | "project_files" | "project_file") {
-                reader.get_ref().set_read_timeout(Some(Duration::from_secs(120)))?;
+        let began = Instant::now();
+        let slow = matches!(operation, "test_model" | "test_mcp" | "provider_test" | "provider_discover"
+            | "rollback_preview" | "rollback_apply" | "search_test" | "project_files" | "project_file");
+        let overall = began + STARTUP_TIMEOUT + if slow {Duration::from_secs(120)} else {IO_TIMEOUT};
+        let mut error = failure("service_not_ready", "本地服务尚未就绪", true);
+        for attempt in 0..3 {
+            let address = match self.address((began + STARTUP_TIMEOUT).min(overall)) {
+                Ok(address) => address,
+                Err(reason) => {error = reason; break;}
+            };
+            let timeout = overall.saturating_duration_since(Instant::now());
+            if timeout.is_zero() {break;}
+            let mut sent = false;
+            let result = Self::connect(address, &self.token, timeout.min(Duration::from_secs(2)))
+                .and_then(|mut reader| {
+                    let timeout = overall.saturating_duration_since(Instant::now())
+                        .min(if slow {Duration::from_secs(120)} else {IO_TIMEOUT});
+                    if timeout.is_zero() {
+                        return Err(std::io::ErrorKind::TimedOut.into());
+                    }
+                    reader.get_ref().set_read_timeout(Some(timeout))?;
+                    reader.get_ref().set_write_timeout(Some(timeout))?;
+                    sent = true;
+                    Self::exchange(&mut reader, &request)
+                });
+            match result {
+                Ok(response) if response["ok"] == true => return Ok(response),
+                Ok(response) => {
+                    error = response;
+                    break;
+                }
+                Err(reason) => {
+                    use std::io::ErrorKind::*;
+                    let transient = matches!(reason.kind(), ConnectionRefused | ConnectionReset |
+                        ConnectionAborted | BrokenPipe | UnexpectedEof | TimedOut | WouldBlock);
+                    let retryable = transient && (!sent || safe_to_replay(&request));
+                    error = if transient && sent && !retryable {
+                        failure("result_unknown", "请求已发出但未收到回执，请先刷新并核对执行结果", false)
+                    } else if matches!(reason.kind(), TimedOut | WouldBlock) {
+                        failure("request_timeout", "本地服务请求超时", retryable)
+                    } else if transient {
+                        failure("connection_lost", "本地服务连接中断", retryable)
+                    } else {
+                        failure("transport_error", "本地服务认证或响应格式异常", false)
+                    };
+                    if !retryable || attempt == 2 || Instant::now() >= overall {break;}
+                    thread::sleep(Duration::from_millis(100 + 100 * attempt));
+                }
             }
-            Self::exchange(&mut reader, &request)
-        })();
-        result.map_err(|error| format!("本机会话请求失败：{error}"))
+        }
+        self.status.0.lock().unwrap().record(operation, diagnostic_code(&error), began.elapsed());
+        Ok(error)
     }
 }
 
@@ -337,6 +508,58 @@ async fn desktop_request(window: tauri::WebviewWindow, request: Value) -> Result
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn desktop_service_ready(window: tauri::WebviewWindow) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = window.state::<DesktopState>();
+        match state.inner() {
+            Ok(sidecar) => {
+                let started = Instant::now();
+                match sidecar.address(started + STARTUP_TIMEOUT) {
+                    Ok(_) => json!({"ok": true}),
+                    Err(error) => {
+                        sidecar.status.0.lock().unwrap().record("startup_wait",
+                            error["code"].as_str().unwrap_or("startup_failed"), started.elapsed());
+                        error
+                    }
+                }
+            }
+            Err(_) => failure("host_start_failed", "无法初始化本地服务宿主", false),
+        }
+    }).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn desktop_service_log(window: tauri::WebviewWindow) -> Value {
+    let state = window.state::<DesktopState>();
+    match state.inner() {
+        Ok(sidecar) => json!(sidecar.status.0.lock().unwrap().log),
+        Err(_) => json!([{"op": "startup", "code": "host_start_failed"}]),
+    }
+}
+
+#[tauri::command]
+fn show_prepared_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    if !window.is_visible().map_err(|error| error.to_string())? {
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_diagnostics(window: tauri::WebviewWindow, contents: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(path) = window.dialog().file().set_parent(&window)
+            .set_title("导出诊断").set_file_name("liancode-diagnostics.json").blocking_save_file()
+        {
+            let path = path.into_path().map_err(|error| error.to_string())?;
+            std::fs::write(path, contents).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }).await.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -391,7 +614,11 @@ async fn open_workbench_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_frame::FramePluginBuilder::new()
+        .auto_titlebar(true).titlebar_height(36).button_width(46).snap_overlay(true).build());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             app.manage(Sidecar::start(app));
@@ -399,9 +626,16 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_request,
+            desktop_service_ready,
+            desktop_service_log,
+            show_prepared_window,
+            window_drag_threshold,
+            begin_window_drag,
+            snap_button_owner,
             desktop_session_stream,
             desktop_stop_stream,
             pick_project,
+            save_diagnostics,
             open_workbench_window
         ])
         .on_window_event(|window, event| {

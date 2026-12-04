@@ -65,6 +65,8 @@ test('binds a checkpoint to its user message even after internal steering messag
   assert.equal(turns[2].model, 'backup');
   const restored = buildConversation(messages, [...events, {seq: 7, kind: 'rollback_applied', data: {run: 12}}], false, ids);
   assert.equal(restored[2].checkpoint, undefined);
+  const expired = buildConversation(messages, [...events, {seq: 7, kind: 'round_checkpoint_expired', data: {run: 12}}], false, ids);
+  assert.equal(expired[2].checkpoint, undefined);
 });
 
 test('accepts ordered reconnect events once even when events for other tasks create sequence gaps', () => {

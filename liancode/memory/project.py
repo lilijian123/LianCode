@@ -79,16 +79,18 @@ def project_context(store, project, query, budget):
     return "\n\n".join(filter(None, (instructions, memory))), used
 
 
-def project_context_sections(store, project, query, budget):
+def project_context_sections(store, project, query, budget, *, read_rules=True, search_memories=True):
     instructions = ""
     excerpts = []
     root_rule = project / "AGENTS.md"
     try:
-        if root_rule.resolve().is_relative_to(project) and root_rule.is_file():
+        if read_rules and root_rule.resolve().is_relative_to(project) and root_rule.is_file():
             with root_rule.open(encoding="utf-8") as source:
                 instructions = "项目 AGENTS.md\n" + source.read(min(9000, budget // 5))
     except (OSError, UnicodeError):
         pass
+    if not search_memories:
+        return instructions, "", []
     project_id = str(project)
     memories = {}
     for row in [*store.pinned_memory(project_id), *search_project_memory(project, query),

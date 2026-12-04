@@ -4,7 +4,6 @@ import {useEffect, useRef, useState} from 'react';
 import {ArrowDown, ArrowUp, Check, Cloud, Eye, EyeOff, GripVertical, Pencil, Plus, Radio, Server, X} from 'lucide-react';
 import {mergeModels, moveModel, providerPresets} from './provider-data';
 import type {Provider, ProviderModel} from './provider-data';
-import {ThemeSettings} from './theme';
 import {CapabilitySettings, ModelMetadata, PricingChoice} from './model-metadata';
 import './providers.css';
 
@@ -24,10 +23,10 @@ const blank = (): Provider => ({
   id: crypto.randomUUID(), name: '', preset: '', endpoint: '', protocol: 'openai', network_mode: 'system', proxy_url: '', models: [],
 });
 
-export function ProviderSettings({request, close, refresh, running, legacy, fallbackModels, openPreferences}: {
-  request: Request; close: () => void; refresh: () => Promise<void>; running: boolean; legacy: () => void;
+export function ProviderSettings({request, refresh, running, legacy, fallbackModels, onSaved}: {
+  request: Request; refresh: () => Promise<void>; running: boolean; legacy: () => void;
   fallbackModels: {name: string; model: string; endpoint: string}[];
-  openPreferences: (page: 'search' | 'budget') => void;
+  onSaved: () => void;
 }) {
   const [providers, setProviders] = useState<Provider[]>([]);
   const [active, setActive] = useState<string | null>(null);
@@ -43,8 +42,13 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
   const [diagnostic, setDiagnostic] = useState<Diagnostic | null>(null);
   const [testModel, setTestModel] = useState('');
   const discoverTrigger = useRef<HTMLButtonElement>(null);
+  const providerForm = useRef<HTMLFormElement>(null);
   const original = providers.find(item => item.id === draft?.id);
   const selectedModel = draft?.models.find(item => item.id === testModel) ?? draft?.models[0];
+
+  useEffect(() => {
+    providerForm.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus();
+  }, [draft?.id]);
 
   function showError(error: unknown) {
     setFeedback(error instanceof Error ? error.message : String(error));
@@ -100,11 +104,13 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
         setSecret('');
         setVisible(false);
         await refresh();
+        onSaved();
         setFeedback(running || result.active_sessions ? '配置已保存，新会话生效' : '配置已保存');
       } else {
         const result = await request<{active: string; active_sessions?: boolean}>({op, id});
         setActive(result.active);
         await refresh();
+        onSaved();
         setFeedback(running || result.active_sessions ? '默认供应商已设置，新会话生效' : '默认供应商已设置');
       }
     } catch (error) {
@@ -128,18 +134,10 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
     setManual('');
   }
 
-  return <div className="modal-backdrop" onMouseDown={event => {if (event.target === event.currentTarget && !busy) close();}}>
-    <section className="modal providers-modal" role="dialog" aria-modal="true" aria-labelledby="providers-title">
-      <header className="modal-header">
-        <div><h2 id="providers-title">模型供应商</h2></div>
-        <button className="icon-button" onClick={close} aria-label="关闭设置" disabled={busy}><X size={19}/></button>
-      </header>
-      <ThemeSettings/>
+  return <section className="settings-card providers-settings" aria-label="模型供应商">
       {!draft ? <>
         <div className="providers-toolbar">
           <button className="secondary-button" onClick={legacy}>旧模型连接</button>
-          <button className="secondary-button" onClick={() => openPreferences('search')}>联网搜索</button>
-          <button className="secondary-button" onClick={() => openPreferences('budget')}>任务提醒</button>
           <button className="primary-button" onClick={() => edit(blank())}><Plus size={16}/> 添加供应商</button>
         </div>
         <div className="provider-list">
@@ -161,7 +159,13 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
           </article>)}
           {!providers.length && <p className="provider-empty muted">暂无供应商</p>}
         </div>
-      </> : <form className="connection-form provider-form" onSubmit={event => {
+      </> : <form ref={providerForm} className="connection-form provider-form" onKeyDown={event => {
+        if (event.key !== 'Escape' || event.defaultPrevented || busy) return;
+        event.preventDefault();
+        setDraft(null);
+        setSecret('');
+        setFeedback('');
+      }} onSubmit={event => {
         event.preventDefault();
         void operate('provider_save');
       }}>
@@ -317,6 +321,5 @@ export function ProviderSettings({request, close, refresh, running, legacy, fall
         </footer>
       </form>}
       {feedback && <p className="feedback provider-feedback" role="status"><Check size={16}/>{feedback}</p>}
-    </section>
-  </div>;
+    </section>;
 }

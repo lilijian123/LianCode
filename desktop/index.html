@@ -2,12 +2,18 @@
 <html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="UTF-8">
+    <script src="/startup-theme.js"></script>
+    <link rel="stylesheet" href="/theme.css">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <link rel="icon" type="image/png" href="/src-tauri/icons/icon.png">
     <title>LianCode</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root"><div hidden data-tauri-frame-tb=""><span id="frame-tb-maximize"></span></div><main class="startup-screen" aria-busy="true">
+      <div class="startup-brand"><img src="/src-tauri/icons/icon.png" alt="" width="36" height="36">LianCode</div>
+      <div class="startup-spinner" aria-hidden="true"></div>
+      <p role="status">正在启动应用…</p>
+    </main></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -275,8 +275,9 @@ class Providers:
         known = state["providers"]
         try:
             if operation == "provider_list":
-                providers = [dict(provider, has_secret=bool(keyring.get_password(KEYRING_SERVICE, f"provider:{key}")))
-                             for key, provider in known.items()]
+                providers = await asyncio.to_thread(lambda: [
+                    dict(provider, has_secret=bool(keyring.get_password(KEYRING_SERVICE, f"provider:{key}")))
+                    for key, provider in known.items()])
                 return {"ok": True, "providers": providers, "active": state["active"]}
             if operation == "provider_activate":
                 identifier = request.get("id")
@@ -299,7 +300,8 @@ class Providers:
             key = f"provider:{identifier}"
             saved = known.get(identifier)
             if not secret and saved and saved["endpoint"] == provider["endpoint"]:
-                secret = keyring.get_password(KEYRING_SERVICE, key) or ""
+                secret = (keyring.get_password(KEYRING_SERVICE, key) if operation == "provider_save"
+                          else await asyncio.to_thread(keyring.get_password, KEYRING_SERVICE, key)) or ""
             if not secret:
                 return {"ok": False, "error": "model_secret_required"}
             if operation == "provider_save":

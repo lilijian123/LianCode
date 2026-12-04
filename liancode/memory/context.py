@@ -85,10 +85,10 @@ class SessionContext:
         self.cutoff, self.summary = store.checkpoint(task) or (0, "")
         self.compaction_unavailable = False
 
-    async def prepare(self, rules, schemas, budget, summarize, event, force=False, *, save_checkpoint=None):
+    async def prepare(self, rules, schemas, budget, summarize, event, force=False, *, save_checkpoint=None, compact_percent=80):
         records = self.store.message_records(self.task, self.cutoff)
         fixed = size(rules) + size(schemas) + (size(self.user_message) if self.user_id <= self.cutoff else 0)
-        threshold = budget * 4 // 5
+        threshold = budget * compact_percent // 100
         remaining = sum(size(message) for _, message in records)
         if (force or not self.compaction_unavailable) and (force or fixed + size(self.summary) + remaining > threshold):
             groups = message_groups(records)
