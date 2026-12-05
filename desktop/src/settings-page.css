@@ -13,6 +13,7 @@
 .settings-content-inner {max-width: 760px; margin: 0 auto;}
 .settings-heading {display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px;}
 .settings-heading h1 {margin: 0; font-size: 20px;}
+.settings-heading-actions {display: flex; align-items: center; gap: 8px;}
 .settings-saved {display: inline-flex; gap: 4px; align-items: center; color: var(--muted); white-space: nowrap; font-size: 12px;}
 .settings-group {display: grid; gap: 8px; margin-bottom: 18px;}
 .settings-group > h2 {margin: 6px 0 0; font-size: 15px;}

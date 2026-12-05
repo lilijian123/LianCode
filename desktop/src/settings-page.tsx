@@ -38,10 +38,10 @@ function SettingRow({label, detail, children}: {label: string; detail: string; c
 }
 
 export function SettingsPage({section, navigate, close, values, save, saved, onSaved, request, project, task,
-  providers, openExtensions, openTools, busyTasks}: {
+  providers, openExtensions, openTools, busyTasks, addProvider}: {
   section: SettingsSection; navigate: (section: SettingsSection) => void; close: () => void;
   values: SettingsValues | null; save: SaveSetting; saved: boolean; onSaved: () => void; request: WorkbenchRequest;
-  project: string; task: number | null; providers: ReactNode; openExtensions: () => void; openTools: () => void; busyTasks: boolean;
+  project: string; task: number | null; providers: ReactNode; addProvider: () => void; openExtensions: () => void; openTools: () => void; busyTasks: boolean;
 }) {
   const [query, setQuery] = useState('');
   const [working, setWorking] = useState(false);
@@ -210,7 +210,10 @@ export function SettingsPage({section, navigate, close, values, save, saved, onS
     <main className="settings-content" aria-label="设置">
       <div className="settings-content-inner">
         <header className="settings-heading"><h1>{terms.length ? '搜索结果' : sections[section][0]}</h1>
-          <span className="settings-saved" role="status">{saved && <><Check size={14}/> 已保存</>}</span></header>
+          <div className="settings-heading-actions">
+            <span className="settings-saved" role="status">{saved && <><Check size={14}/> 已保存</>}</span>
+            {!terms.length && section === 'providers' && <button type="button" className="primary-button" onClick={addProvider}>＋ 添加供应商</button>}
+          </div></header>
         {error && <p className="feedback" role="alert">{error}</p>}
         {!results.length && <p className="muted">没有匹配的设置</p>}
         {results.map(id => <section className="settings-group" key={id} aria-label={sections[id][0]}>

@@ -404,7 +404,7 @@ impl Sidecar {
             | "test_model" | "list_tasks" | "submit" | "snapshot" | "events" | "stop"
             | "approve" | "list_extensions" | "save_extension" | "delete_extension" | "test_mcp"
             | "list_memory" | "save_memory" | "delete_memory" | "tool_catalog" | "tool_setting"
-            | "automation" | "automation_action" | "provider_list" | "provider_save"
+            | "automation" | "automation_action" | "provider_list" | "provider_save" | "provider_delete"
             | "provider_discover" | "provider_activate" | "provider_test" | "create_project"
             | "update_project" | "delete_project" | "move_task" | "delete_task"
             | "rollback_preview" | "rollback_apply" | "context_search" | "branch"

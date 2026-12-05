@@ -45,5 +45,6 @@ test('a remembered connection is scoped to its conversation with fallback for re
 
 test('turns retain the answering model after the next message switches models', () => {
   const messages = ['hello', 'one', 'again', 'two'].map((content, index) => ({role: index % 2 ? 'assistant' : 'user', content}));
-  assert.deepEqual(buildConversation(messages, events, false).map(turn => turn.model), ['model-a', 'model-b']);
+  assert.deepEqual(buildConversation(messages, events, false).map(turn => [turn.connection, turn.model]),
+    [['a', 'model-a'], ['b', 'model-b']]);
 });

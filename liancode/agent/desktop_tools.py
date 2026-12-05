@@ -142,7 +142,7 @@ def _automation_action(store, task, caps, request, *, providers=None):
         model, one_shot = _string(request, "model"), request.get("one_shot", True)
         models = store.settings("models")
         if providers:
-            models.update(providers.connections())
+            models = providers.connections(models)
         if model not in models or type(one_shot) is not bool:
             raise ValueError("请选择用于执行计划的模型连接")
         record = cron.add(_string(request, "label"), _string(request, "expression"),

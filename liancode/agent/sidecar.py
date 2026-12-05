@@ -40,14 +40,16 @@ async def _serve(store, token, port, model, desktop=False):
             project = store.task_details(task)["project"]
             if desktop:
                 models = store.settings("models")
+                aliases = providers.aliases()
                 selected = desktop_model.get() or model
                 if not selected:
-                    available = models | providers.connections()
+                    available = providers.connections(models)
                     remembered = store.settings("conversation_models").get(str(task))
                     previous = (store.task_connection(task) or {}).get("name")
                     selected = remembered if remembered in available else previous if previous in available else None
                 selected = selected or providers.current_model()
-                saved = models.get(selected) or models.get(store.settings("ui").get("connection"))
+                legacy = selected or store.settings("ui").get("connection")
+                saved = models.get(legacy) if legacy not in aliases else None
             else:
                 selected = model or store.settings("conversation_models").get(str(task))
                 saved = store.settings("models").get(selected) or store.task_connection(task)
@@ -99,6 +101,9 @@ async def _serve(store, token, port, model, desktop=False):
                 return await run(Agent(store, primary, fallback=backup))
 
         bridge = DesktopSessionServer(store, token, dispatch, client) if desktop else None
+        if bridge:
+            providers = bridge.providers
+            providers.migrate_legacy(store.settings("models"), store.settings("ui").get("connection"))
         service = bridge or LocalSessionServer(store, token, dispatch)
         workspace = bridge.workspace if bridge else DesktopWorkspace(store, service._runs)
         service.on_branch = workspace.register_branch

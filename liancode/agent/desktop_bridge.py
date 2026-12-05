@@ -203,7 +203,23 @@ class DesktopSessionServer(LocalSessionServer):
             return await respond_extensions(self.store, operation, request)
         if operation in DESKTOP_TOOLS_OPS:
             return desktop_tools_operation(self.store, operation, request, providers=self.providers)
+        if operation in ("workspace", "provider_list"):
+            try:
+                self.providers.migrate_legacy(self.store.settings("models"), self.store.settings("ui").get("connection"))
+            except keyring.errors.KeyringError:
+                return {"ok": False, "error": "keyring_error"}
         if operation in PROVIDER_OPERATIONS:
+            if operation == "provider_delete":
+                identifier = request.get("id")
+                if not isinstance(identifier, str):
+                    return {"ok": False, "error": "invalid_request"}
+                if self._runs:
+                    return {"ok": False, "error": "task_busy"}
+                prefix = f"provider:{identifier}:"
+                aliases = self.providers.aliases()
+                if any(aliases.get(name, name).startswith(prefix)
+                       for name in self.store.settings("cron_connections").values()):
+                    return {"ok": False, "error": "连接已绑定定时任务，请先调整任务的模型配置"}
             result = await self.providers.respond(operation, request)
             if result["ok"] and operation in ("provider_save", "provider_activate"):
                 result["active_sessions"] = bool(self._runs)
@@ -246,7 +262,7 @@ class DesktopSessionServer(LocalSessionServer):
             if attachments and direct:
                 return {"ok": False, "error": "invalid_request"}
             if any(item["kind"] == "image" for item in attachments):
-                saved = self.store.settings("models") | self.providers.connections()
+                saved = self.providers.connections(self.store.settings("models"))
                 if not saved.get(name, {}).get("vision"):
                     return {"ok": False, "error": "vision_required"}
             selection = desktop_model.set(name)
@@ -267,23 +283,24 @@ class DesktopSessionServer(LocalSessionServer):
 
     def _workspace_snapshot(self):
         ui = self.store.settings("ui")
-        models = self.store.settings("models")
-        usable = bool(models) or self.providers.has_usable_connection()
-        models.update(self.providers.connections())
+        aliases = self.providers.aliases()
+        catalog = self.providers.model_catalog()
+        models = {model["name"]: model for model in self.providers.connections().values()}
+        default = next((model["connection"] for group in catalog for model in group["models"] if model["is_default"]), None)
+        current = ui.get("connection")
         return {
             "ok": True,
             **self.workspace.snapshot(),
-            "models": [{key: value for key, value in model.items() if key in MODEL_FIELDS}
-                       for model in models.values()],
-            "current_model": self.providers.current_model() or ui.get("connection"),
-            "has_usable_model": usable,
+            "models": list(models.values()),
+            "model_catalog": catalog,
+            "model_aliases": aliases,
+            "current_model": default or aliases.get(current, current),
+            "has_usable_model": bool(catalog),
             "conversation_models": self.store.settings("conversation_models"),
         }
 
     def _has_model(self, name):
-        return isinstance(name, str) and (
-            name in self.store.settings("models") or name in self.providers.connections()
-        )
+        return isinstance(name, str) and name in self.providers.connections(self.store.settings("models"))
 
     async def _model(self, operation, request):
         secret, clear = request.get("secret", ""), request.get("clear_secret", False)

@@ -9,12 +9,14 @@ import {
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Inspector, ModelSettings } from './panels';
+import { Inspector } from './panels';
 import { ProviderSettings } from './providers';
 import { Onboarding } from './onboarding';
 import { SettingsPage } from './settings-page';
 import type { SaveSetting, SettingsSection, SettingsValues } from './settings-page';
-import { ModelMetadata, modelOptionDetails } from './model-metadata';
+import { ModelMetadata } from './model-metadata';
+import { ModelPicker } from './model-picker';
+import { modelPickerGroups } from './model-picker-data';
 import { DropdownMenu, InfoPopover, MenuItems, Popover, SelectMenu } from './overlays';
 import type { Anchor } from './overlay-data';
 import { CommandPalette } from './command-palette';
@@ -38,7 +40,7 @@ import { Titlebar } from './titlebar';
 import type { Pane } from './panels';
 import { buildConversation, commandHints, mergeSessionFrame } from './session';
 import { conversationMetrics, conversationModel, sessionSpend, spendingAlerts } from './conversation-metrics';
-import type { CommandExtensions, Model, ProjectDetails, RollbackFile, SessionEvent, SessionFrame, SessionView, Task, Workspace } from './session';
+import type { CommandExtensions, ProjectDetails, RollbackFile, SessionEvent, SessionFrame, SessionView, Task, Workspace } from './session';
 import './styles.css';
 
 const errorLabels: Record<string, string> = {
@@ -147,7 +149,7 @@ function App() {
   const [settingsSaved, setSettingsSaved] = useState(false);
   const savedTimer = useRef(0);
   const settingsReturn = useRef<{scroll: number; stick: boolean; focus: HTMLElement | null} | null>(null);
-  const [legacySettings, setLegacySettings] = useState(false);
+  const [createProvider, setCreateProvider] = useState(false);
   const [commands, setCommands] = useState<CommandExtensions | null>(null);
   const [commandIndex, setCommandIndex] = useState(0);
   const commandTrigger = useRef<HTMLButtonElement>(null);
@@ -302,10 +304,15 @@ function App() {
     || event.kind === 'tool_finished' && ['write_file', 'edit_file'].includes((event.data as {name: string}).name))?.seq ?? 0;
   const latestRunEvent = events.findLast(event => event.kind === 'run_started');
   const latestRun = latestRunEvent?.data as {connection?: string} | undefined;
-  const model = workspace ? conversationModel(workspace.models, workspace.current_model,
-    task === null ? draftModel : workspace.conversation_models?.[task], latestRun?.connection) : '';
+  const modelGroups = useMemo(() => workspace ? modelPickerGroups(workspace) : [], [workspace]);
+  const selectableModels = modelGroups.flatMap(group => group.models.map(item => ({...item, name: item.key})));
+  const rememberedModel = task === null ? draftModel : workspace?.conversation_models?.[task];
+  const aliases = workspace?.model_aliases;
+  const model = workspace ? conversationModel(selectableModels, workspace.current_model,
+    (rememberedModel && aliases?.[rememberedModel]) || rememberedModel,
+    (latestRun?.connection && aliases?.[latestRun.connection]) || latestRun?.connection) : '';
   const selectedModel = workspace?.models.find(item => item.name === model);
-  const metrics = conversationMetrics(events, selectedModel);
+  const metrics = conversationMetrics(events, selectedModel, aliases);
   const spend = sessionSpend(events);
   const compactSpend = spend.fees.size === 1 ? [...spend.fees].map(([currency, cost]) =>
     /^[A-Za-z]{3}$/.test(currency)
@@ -420,7 +427,6 @@ function App() {
         else if (editor) setEditor(null);
         else if (commands) setCommands(null);
         else if (management) setManagement(null);
-        else if (settings && legacySettings) setLegacySettings(false);
         else if (settings) closeSettings();
         else if (picker) setPicker(false);
         else if (rename !== null) setRename(null);
@@ -444,7 +450,7 @@ function App() {
     }
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
-  }, [commands, management, picker, settings, legacySettings, rename, project, submitting, transcript, task,
+  }, [commands, management, picker, settings, rename, project, submitting, transcript, task,
     editor, workspaceAction, workspaceMenu, undo, responding, editMessage, openedFile, workspace, active, connected]);
 
   async function select(nextProject: string, nextTask: number | null) {
@@ -508,7 +514,6 @@ function App() {
 
   function closeSettings() {
     const previous = settingsReturn.current;
-    setLegacySettings(false);
     setSettings(false);
     requestAnimationFrame(() => {
       if (!previous) return;
@@ -801,23 +806,10 @@ function App() {
     }
   }
 
-  function modelArgs(config: Model, secret: string, clear: boolean) {
-    return {config, ...(secret ? {secret} : {}), ...(clear ? {clear_secret: true} : {})};
-  }
-
-  async function saveModel(config: Model, secret: string, clear: boolean) {
-    const {model: saved} = await request<{model: Model}>({op: 'save_model', ...modelArgs(config, secret, clear)});
-    setWorkspace(data => data && {...data, current_model: saved.name,
-      models: [...data.models.filter(value => value.name !== saved.name), saved], has_usable_model: true});
-    if (task === null) setDraftModel(saved.name);
-    setLegacySettings(false);
-    indicateSaved();
-  }
-
   async function refreshModels() {
     const data = await request<Workspace>({op: 'workspace'});
-    setWorkspace(previous => previous && {...previous, models: data.models, current_model: data.current_model,
-      has_usable_model: data.has_usable_model});
+    setWorkspace(previous => previous && {...previous, models: data.models, model_catalog: data.model_catalog, current_model: data.current_model,
+      has_usable_model: data.has_usable_model, model_aliases: data.model_aliases});
     if (task === null) setDraftModel(previous => data.models.some(item => item.name === previous) ? previous : undefined);
   }
 
@@ -873,8 +865,10 @@ function App() {
       run: () => void select(path, workspace.selected_conversations[path] ?? null)})),
     ...workspace.tasks.map(item => ({id: `task:${item.id}`, label: item.title, detail: `切换对话 · ${projectName(item.project)}`,
       run: () => void select(item.project, item.id)})),
-    ...(savingModel || submitting || active ? [] : workspace.models.map(item => ({id: `model:${item.name}`, label: '切换模型',
-      detail: `${item.model}${item.name === model ? ' · 当前' : ''}`, run: () => void changeModel(item.name)}))),
+    ...(savingModel || submitting || active ? [] : modelGroups.flatMap(group => group.models.map(item => ({
+      id: `model:${item.key}`, label: '切换模型', detail: `${group.label} · ${item.name}${item.key === model ? ' · 当前' : ''}`,
+      run: () => void changeModel(item.key),
+    })))),
     ...(submitting ? [] : (Object.keys(permissionModes) as PermissionMode[]).map(mode => ({id: `permission:${mode}`,
       label: '切换权限档位', detail: permissionModes[mode].label, run: () => setPermissionMode(mode)}))),
     ...(connected && model && !submitting && !setup ? commandHints(paletteSkills, '/skill ').map(hint => ({
@@ -978,8 +972,8 @@ function App() {
         const element = event.currentTarget;
         stickToBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
       }}>
-        {setup && <Onboarding request={request} modelReady={modelReady} projectReady={projectReady} refresh={refreshModels}
-          pick={() => initializeWorkspace(false)} free={() => initializeWorkspace(true)} advanced={() => openSettings('providers')}/>}
+        {setup && <Onboarding modelReady={modelReady} projectReady={projectReady}
+          pick={() => initializeWorkspace(false)} free={() => initializeWorkspace(true)} openModels={() => openSettings('providers')}/>}
         {empty && !setup && <section className="welcome">
           <h1>{project === FREE_PROJECT ? '自由对话' : project ? '新建对话' : '打开工作台'}</h1>
           {!project && workspace && <button className="primary-button" onClick={() => void addProject()}><FolderPlus size={16}/> 添加项目</button>}
@@ -996,7 +990,7 @@ function App() {
             {(turn.answer || turn.thinking || turn.tools.length > 0 || turn.replyId || turn.checkpoint || (active && index === turns.length - 1 && !pendingPrompt)) &&
               <div className="assistant-message">
                 <div className="assistant-label"><span><Code2 size={15}/></span> Harness
-                  {turn.model && <small title={turn.model}>{turn.model}{turn.fallback ? ' · 备用模型' : ''}</small>}
+                  {turn.model && <small title={turn.connection ?? turn.model}>{turn.model}{turn.fallback ? ' · 备用模型' : ''}</small>}
                   {active && index === turns.length - 1 && !pendingPrompt && <i className="running-dot"/>}
                   {((turn.replyId !== undefined && turn.userId !== undefined) || turn.checkpoint !== undefined) &&
                     <DropdownMenu label="回复操作" trigger={<MoreHorizontal size={16}/>} className="turn-actions" alignEnd
@@ -1182,12 +1176,9 @@ function App() {
             <div className="composer-toolbar">
               <button ref={commandTrigger} type="button" className="icon-button" aria-label="可用指令" title="可用指令"
                 disabled={!project} aria-expanded={commands !== null} onClick={() => void openCommands()}><Terminal size={16}/></button>
-              {workspace?.models.length ? <SelectMenu label="当前对话使用的模型" className="model-select" side="up"
-                value={model} disabled={submitting || active || savingModel} icon={<Code2 size={15}/>}
-                onChange={value => void changeModel(value)}
-                options={workspace.models.map(item => ({value: item.name, label: item.name.startsWith('provider:') ? item.model : item.name,
-                  detail: item.name.startsWith('provider:') ? `${new URL(item.endpoint).hostname} · ${modelOptionDetails(item)}`
-                    : modelOptionDetails(item)}))}/>
+              {modelGroups.length ? <ModelPicker groups={modelGroups} value={model}
+                disabled={submitting || active || savingModel} onChange={value => void changeModel(value)}
+                onOpen={() => void refreshModels().catch(showError)}/>
                 : <button className="model-select overlay-trigger" type="button" disabled={!workspace} onClick={() => openSettings('providers')}>
                   <Code2 size={15}/> 选择模型 <ChevronDown size={13}/></button>}
               <SelectMenu label="此窗口的权限档位" className={`model-select permission-select permission-${permissionMode}`}
@@ -1338,18 +1329,14 @@ function App() {
         <button className="primary-button" disabled={responding || (workspaceAction.kind === 'move' && moveTarget === workspaceAction.project)}>确认</button></footer>
     </form></div>}
   </div>
-    {settings && workspace && <SettingsPage section={settingsSection} navigate={next => {
-      setLegacySettings(false);
-      setSettingsSection(next);
-    }} close={closeSettings} values={preferences} save={saveSetting} saved={settingsSaved} onSaved={indicateSaved}
+    {settings && workspace && <SettingsPage section={settingsSection} navigate={setSettingsSection}
+      close={closeSettings} values={preferences} save={saveSetting} saved={settingsSaved} onSaved={indicateSaved}
       request={request} project={project} task={task} busyTasks={active || submitting}
       openExtensions={() => setManagement('extensions')} openTools={() => setManagement('catalog')}
-      providers={!legacySettings ? <ProviderSettings request={request} running={active} fallbackModels={workspace.models}
-        refresh={refreshModels} legacy={() => setLegacySettings(true)} onSaved={indicateSaved}/>
-        : <ModelSettings models={workspace.models.filter(item => !item.name.startsWith('provider:'))} current={model}
-          save={saveModel} fallbackModels={workspace.models}
-          test={async (config, secret, clear) => (await request<{message: string}>({op: 'test_model', ...modelArgs(config, secret, clear)})).message}
-          close={() => setLegacySettings(false)}/>}/>}
+      addProvider={() => setCreateProvider(true)}
+      providers={<ProviderSettings request={request} running={active} fallbackModels={workspace.models}
+        refresh={refreshModels} createRequested={createProvider} onCreateHandled={() => setCreateProvider(false)}
+        onSaved={indicateSaved}/>}/>}
     {management === 'extensions' && <ExtensionsPanel project={project || null} task={task} request={request} close={() => setManagement(null)}/>}
     {management === 'memory' && project && <MemoryPanel project={project} request={request} close={() => setManagement(null)}/>}
     {(management === 'catalog' || management === 'results' || management === 'automation') && project &&

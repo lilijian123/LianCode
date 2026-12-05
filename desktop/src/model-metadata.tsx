@@ -13,12 +13,6 @@ export function modelPricing(model: ModelDetails) {
   return `${prices.join(' / ')} ${model.currency || '币种待设'} / ${(model.units ?? 1_000_000).toLocaleString('zh-CN')} Token`;
 }
 
-export function modelOptionDetails(model: ModelDetails) {
-  return [...capabilities.map(([field, label]) => `${label}${model[field] == null ? ' 未知' : model[field] ? '' : ' 关闭'}`),
-    model.context_tokens ? `上下文 ${model.context_tokens.toLocaleString('zh-CN')}` : '上下文 32,768（默认）',
-    modelPricing(model)].filter(Boolean).join(' · ');
-}
-
 export function ModelMetadata({model}: {model: ModelDetails}) {
   return <span className="model-metadata">
     {capabilities.map(([field, label]) => <small key={field} data-support={model[field] == null ? 'unknown' : model[field] ? 'yes' : 'no'}>

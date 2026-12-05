@@ -1,13 +1,14 @@
 import type {Model, SessionEvent, TaskBudget} from './session';
 
-export function conversationModel(models: Model[], fallback: string | null, choice?: string, previous?: string) {
+export function conversationModel(models: Pick<Model, 'name'>[], fallback: string | null, choice?: string, previous?: string) {
   return [choice, previous, fallback].find(name => models.some(model => model.name === name)) ?? models[0]?.name ?? '';
 }
 
-export function conversationMetrics(events: SessionEvent[], model?: Model) {
+export function conversationMetrics(events: SessionEvent[], model?: Model, aliases?: Record<string, string>) {
   const start = events.findLast(event => event.kind === 'run_started' || event.kind === 'transport_submitted');
-  const current = start?.kind === 'run_started' && (start.data as {connection?: string}).connection === model?.name;
-  const measurement = current ? events.findLast(event => event.seq > start.seq && event.kind === 'context_window') : undefined;
+  const connection = start?.kind === 'run_started' ? (start.data as {connection?: string}).connection : undefined;
+  const current = connection && (aliases?.[connection] ?? connection) === model?.name;
+  const measurement = current && start ? events.findLast(event => event.seq > start.seq && event.kind === 'context_window') : undefined;
   const report = measurement?.data as {input_tokens: number; limit: number; estimated: boolean; cached_tokens?: number | null} | undefined;
   const input = report?.input_tokens ?? null;
   const limit = report?.limit ?? model?.context_tokens ?? null;

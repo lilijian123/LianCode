@@ -13,6 +13,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 from urllib.request import getproxies, proxy_bypass
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 import keyring
@@ -21,7 +22,8 @@ from .model import (KEYRING_SERVICE, MODEL_CAPABILITIES, ModelConnection, anthro
                     retry_model, validate_probe)
 
 
-PROVIDER_OPERATIONS = {"provider_list", "provider_save", "provider_activate", "provider_discover", "provider_test"}
+PROVIDER_OPERATIONS = {"provider_list", "provider_save", "provider_activate", "provider_delete",
+                       "provider_discover", "provider_test"}
 
 
 def open_http_client(network_mode="system", proxy_url="", *, timeout=60):
@@ -59,6 +61,8 @@ def _provider(raw):
         model_id = model["id"].strip()
         models[model_id] = {"id": model_id, "context_tokens": _positive(model.get("context_tokens")),
                             "max_output_tokens": _positive(model.get("max_output_tokens"))}
+        if rounds := _positive(model.get("max_rounds")):
+            models[model_id]["max_rounds"] = rounds
         retries, fallback = model.get("retries", 1), model.get("fallback", "")
         if type(retries) is not int or not 0 <= retries <= 5 or not isinstance(fallback, str):
             raise ValueError
@@ -103,7 +107,7 @@ def model_catalog(provider, secret):
     base = endpoint.removesuffix("/chat/completions")
     if host == "api.deepseek.com":
         base = base.removesuffix("/v1/messages").removesuffix("/v1").removesuffix("/anthropic")
-    return base + "/models", {"Authorization": f"Bearer {secret}"}
+    return base + "/models", {"Authorization": f"Bearer {secret}"} if secret else {}
 
 
 def _catalog_model(row):
@@ -218,19 +222,79 @@ class Providers:
         provider = state["providers"].get(state["active"])
         return f"provider:{provider['id']}:{provider['models'][0]['id']}" if provider and provider["models"] else None
 
-    def has_usable_connection(self):
-        try:
-            return any(provider["models"] and keyring.get_password(KEYRING_SERVICE, f"provider:{identifier}")
-                       for identifier, provider in self._load()["providers"].items())
-        except keyring.errors.KeyringError:
-            return False
+    def aliases(self):
+        return self._load().get("legacy_connections", {})
 
-    def connections(self):
-        result = {}
-        for provider in self._load()["providers"].values():
+    def migrate_legacy(self, connections, active):
+        state = self._load()
+        aliases = state.setdefault("legacy_connections", {})
+        changed = False
+        for name, saved in connections.items():
+            if name in aliases:
+                continue
+            config = ModelConnection(**saved)
+            endpoint = config.endpoint.rstrip("/")
+            host = httpx.URL(endpoint).host
+            preset = {"api.deepseek.com": "deepseek", "api.openai.com": "openai",
+                      "dashscope.aliyuncs.com": "qwen", "api.moonshot.cn": "kimi",
+                      "open.bigmodel.cn": "glm"}.get(host, "custom-openai")
+            protocol = "anthropic" if config.protocol == "Anthropic Messages" else "openai"
+            if preset == "deepseek" and protocol == "anthropic":
+                preset = "deepseek-anthropic"
+            identifier = uuid5(NAMESPACE_URL, f"{self.path.resolve()}:{name}").hex
+            model = {**asdict(config), "id": config.model}
+            provider = _provider({"id": identifier, "name": name, "preset": preset, "protocol": protocol,
+                                  "endpoint": endpoint, "network_mode": "system", "models": [model]})
+            secret = keyring.get_password(KEYRING_SERVICE, name)
+            if secret:
+                keyring.set_password(KEYRING_SERVICE, f"provider:{identifier}", secret)
+            else:
+                provider["allow_no_key"] = True
+            state["providers"][identifier] = provider
+            aliases[name] = self.connection(provider, provider["models"][0]).name
+            if not state["active"] or active == name:
+                state["active"] = identifier
+            changed = True
+        if changed:
+            self._save(state)
+
+    def model_catalog(self):
+        state = self._load()
+        groups = []
+        for identifier, provider in state["providers"].items():
+            if not provider["models"]:
+                continue
+            try:
+                if not provider.get("allow_no_key") and not keyring.get_password(KEYRING_SERVICE, f"provider:{identifier}"):
+                    continue
+            except keyring.errors.KeyringError:
+                continue
+            identity = {"provider_id": identifier, "provider_name": provider["name"]}
+            models = []
+            for index, model in enumerate(provider["models"]):
+                config = self.connection(provider, model)
+                models.append({
+                    **identity, "model_id": config.model, "display_name": config.model, "connection": config.name,
+                    "is_default": identifier == state["active"] and index == 0,
+                    "capabilities": {"tool_use": config.tool_calling, "vision": config.vision, "reasoning": config.reasoning},
+                    "context_tokens": config.context_tokens,
+                    "pricing": {key: getattr(config, key) for key in ("input_price", "output_price", "currency", "units")},
+                })
+            models.sort(key=lambda item: (item["display_name"].casefold(), item["model_id"]))
+            models.sort(key=lambda item: tuple(int(part) for part in re.findall(r"[0-9]+", item["model_id"])),
+                        reverse=True)
+            groups.append({**identity, "models": models})
+        return groups
+
+    def connections(self, legacy=None):
+        state = self._load()
+        aliases = state.get("legacy_connections", {})
+        result = {name: config for name, config in (legacy or {}).items() if name not in aliases}
+        for provider in state["providers"].values():
             for model in provider["models"]:
                 config = self.connection(provider, model)
                 result[config.name] = asdict(config)
+        result.update({alias: result[name] for alias, name in aliases.items() if name in result})
         return result
 
     @staticmethod
@@ -239,16 +303,19 @@ class Providers:
                                protocol="Anthropic Messages" if provider["protocol"] == "anthropic"
                                else "OpenAI Chat Completions",
                                context_tokens=model["context_tokens"] or 32_768,
+                               max_rounds=model.get("max_rounds", 12),
                                input_price=model.get("input_price", ""), output_price=model.get("output_price", ""),
                                currency=model.get("currency", ""), units=model.get("units", 1_000_000),
                                retries=model.get("retries", 1), fallback=model.get("fallback", ""),
                                **{field: model.get(field) for field in MODEL_CAPABILITIES})
 
     def runtime(self, name):
+        state = self._load()
+        name = state.get("legacy_connections", {}).get(name, name)
         if not name or not name.startswith("provider:") or name.count(":") < 2:
             return None
         _, identifier, model_id = name.split(":", 2)
-        provider = self._load()["providers"].get(identifier)
+        provider = state["providers"].get(identifier)
         model = next((item for item in provider["models"] if item["id"] == model_id), None) if provider else None
         if model:
             return provider, self.connection(provider, model), keyring.get_password(KEYRING_SERVICE,
@@ -262,9 +329,11 @@ class Providers:
         try:
             if found := self.runtime(name):
                 provider, config, secret = found
+                if config.name == primary.name:
+                    return None
                 scoped = await stack.enter_async_context(open_http_client(provider["network_mode"], provider["proxy_url"]))
                 return scoped, config, secret
-            if saved := store.settings("models").get(name):
+            if name not in self.aliases() and (saved := store.settings("models").get(name)):
                 return client, ModelConnection(**saved), keyring.get_password(KEYRING_SERVICE, name) or ""
         except keyring.errors.KeyringError:
             return None
@@ -279,13 +348,23 @@ class Providers:
                     dict(provider, has_secret=bool(keyring.get_password(KEYRING_SERVICE, f"provider:{key}")))
                     for key, provider in known.items()])
                 return {"ok": True, "providers": providers, "active": state["active"]}
-            if operation == "provider_activate":
+            if operation in ("provider_activate", "provider_delete"):
                 identifier = request.get("id")
                 if not isinstance(identifier, str) or identifier not in known:
                     return {"ok": False, "error": "model_not_found"}
-                state["active"] = identifier
+                if operation == "provider_activate":
+                    if not known[identifier]["models"]:
+                        return {"ok": False, "error": "model_not_found"}
+                    state["active"] = identifier
+                else:
+                    key = f"provider:{identifier}"
+                    if keyring.get_password(KEYRING_SERVICE, key):
+                        keyring.delete_password(KEYRING_SERVICE, key)
+                    del known[identifier]
+                    if state["active"] == identifier:
+                        state["active"] = next((key for key, provider in known.items() if provider["models"]), None)
                 self._save(state)
-                return {"ok": True, "active": identifier}
+                return {"ok": True, "active": state["active"]}
 
             try:
                 provider = _provider(request.get("provider"))
@@ -302,18 +381,18 @@ class Providers:
             if not secret and saved and saved["endpoint"] == provider["endpoint"]:
                 secret = (keyring.get_password(KEYRING_SERVICE, key) if operation == "provider_save"
                           else await asyncio.to_thread(keyring.get_password, KEYRING_SERVICE, key)) or ""
-            if not secret:
+            if not secret and not (saved and saved.get("allow_no_key") and saved["endpoint"] == provider["endpoint"]):
                 return {"ok": False, "error": "model_secret_required"}
             if operation == "provider_save":
-                if not provider["models"]:
-                    return {"ok": False, "error": "invalid_model"}
                 if request.get("secret", "").strip():
                     keyring.set_password(KEYRING_SERVICE, key, secret)
+                if not secret:
+                    provider["allow_no_key"] = True
                 known[identifier] = provider
-                if state["active"] is None:
-                    state["active"] = identifier
+                if not known.get(state["active"], {}).get("models"):
+                    state["active"] = next((key for key, provider in known.items() if provider["models"]), None)
                 self._save(state)
-                return {"ok": True, "provider": dict(provider, has_secret=True), "active": state["active"]}
+                return {"ok": True, "provider": dict(provider, has_secret=bool(secret)), "active": state["active"]}
         except keyring.errors.KeyringError:
             return {"ok": False, "error": "keyring_error"}
         except OSError:

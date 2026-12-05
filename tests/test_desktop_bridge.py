@@ -537,7 +537,8 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.request("test_model", config=moved))["ok"])
             self.assertFalse((await self.request("save_model", config=moved))["ok"])
             workspace = await self.request("workspace")
-            self.assertEqual(workspace["models"], [saved["model"]])
+            canonical = workspace["model_aliases"]["test"]
+            self.assertEqual(workspace["models"], [dict(saved["model"], name=canonical)])
             self.assertNotIn("fixture-secret", repr(workspace))
             self.assertNotIn(b"fixture-secret", self.database.read_bytes())
             await self.request("add_project", path=str(self.project))
@@ -548,11 +549,14 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
                 while (snapshot := await self.request("snapshot", task=task))["active"]:
                     await asyncio.sleep(0.01)
             self.assertIn({"role": "assistant", "content": "Desktop response"}, snapshot["messages"])
-            self.assertEqual((await self.request("workspace"))["current_model"], "test")
+            self.assertEqual((await self.request("workspace"))["current_model"], canonical)
             self.assertEqual(Store(self.database).task_connection(task)["model"], "fixture")
             config["model"] = "updated-fixture"
-            await self.request("save_model", config=config)
-            self.assertEqual(await self.request("submit", task=task, prompt="Resume", request_id="next"),
+            migrated = (await self.request("provider_list"))["providers"][0]
+            migrated["models"].append({"id": config["model"]})
+            self.assertTrue((await self.request("provider_save", provider=migrated))["ok"])
+            self.assertEqual(await self.request("submit", task=task, prompt="Resume", request_id="next",
+                                                model=f"provider:{migrated['id']}:{config['model']}"),
                              {"ok": True, "duplicate": False})
             async with asyncio.timeout(8):
                 while (await self.request("snapshot", task=task))["active"]:
@@ -590,6 +594,117 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         with exclusive_session_writer(self.database):
             events = Store(self.database).events(task, "transport_finished")
             self.assertEqual(events[-1]["data"], {"request_id": "first", "status": "已停止"})
+
+    async def test_legacy_migration_keeps_history_cron_and_all_enabled_models(self):
+        store = Store(self.database)
+        task = store.new_task(str(self.project), "已有会话")
+        old = {"name": "DeepSeek", "endpoint": "http://127.0.0.1:1/v1", "model": "deepseek-4pro",
+               "max_rounds": 18, "context_tokens": 65536, "vision": True, "input_price": "2.5", "currency": "USD"}
+        self.assertTrue((await self.request("save_model", config=old, secret="legacy-fixture"))["ok"])
+        self.assertTrue((await self.request("set_task_model", task=task, model=old["name"]))["ok"])
+        store.save("cron_connections", str(task), old["name"])
+        run = store.start(task, old)
+        store.event(task, run, "run_started", {"run": run, "connection": old["name"], "model": old["model"]})
+
+        listing = await self.request("provider_list")
+        self.assertNotIn("legacy", listing)
+        provider, = listing["providers"]
+        self.assertEqual(provider["name"], old["name"])
+        self.assertEqual(provider["endpoint"], old["endpoint"])
+        self.assertTrue(provider["has_secret"])
+        self.assertEqual(provider["models"][0]["id"], old["model"])
+        for field in ("max_rounds", "context_tokens", "vision", "input_price", "currency"):
+            self.assertEqual(provider["models"][0][field], old[field])
+        provider["models"].extend({"id": model} for model in ("deepseek-4.1flash", "deepseek-3.5"))
+        self.assertTrue((await self.request("provider_save", provider=provider))["ok"])
+        workspace = await self.request("workspace")
+        canonical = f"provider:{provider['id']}:{old['model']}"
+        self.assertEqual(workspace["model_aliases"], {old["name"]: canonical})
+        self.assertEqual(workspace["current_model"], canonical)
+        self.assertEqual(workspace["conversation_models"][str(task)], old["name"])
+        self.assertEqual(store.settings("cron_connections")[str(task)], old["name"])
+        self.assertEqual(store.events(task, "run_started")[0]["data"]["connection"], old["name"])
+        group, = workspace["model_catalog"]
+        self.assertEqual([item["model_id"] for item in group["models"]],
+                         ["deepseek-4.1flash", "deepseek-4pro", "deepseek-3.5"])
+        self.assertEqual(len((await self.request("provider_list"))["providers"]), 1)
+        self.assertFalse((await self.request("provider_delete", id=provider["id"]))["ok"])
+
+        persisted = (self.workspace / ".harness" / "providers.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(persisted)["legacy_connections"], workspace["model_aliases"])
+        self.assertNotIn("legacy-fixture", persisted)
+        self.assertNotIn("legacy-fixture", repr(workspace))
+
+    async def test_catalog_and_cross_provider_selection_keep_run_identity(self):
+        async def serve(reader, writer, provider):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                fields = dict(line.split(b": ", 1) for line in headers.lower().split(b"\r\n") if b": " in line)
+                body = json.loads(await reader.readexactly(int(fields[b"content-length"])))
+                calls.append((provider, fields[b"authorization"], body["model"]))
+                chunk = json.dumps({"choices": [{"delta": {"content": f"Reply from {provider}"}}]})
+                data = f"data: {chunk}\n\ndata: [DONE]\n\n".encode()
+                writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "
+                             + str(len(data)).encode() + b"\r\n\r\n" + data)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        calls = []
+        store = Store(self.database)
+        task = store.new_task(str(self.project), "跨供应商同名模型")
+        async with (await asyncio.start_server(lambda r, w: serve(r, w, "alpha"), "127.0.0.1", 0) as alpha,
+                    await asyncio.start_server(lambda r, w: serve(r, w, "beta"), "127.0.0.1", 0) as beta):
+            for identifier, label, endpoint in [("alpha", "DeepSeek", alpha), ("beta", "Qwen", beta)]:
+                provider = {"id": identifier, "name": label, "preset": "custom",
+                            "endpoint": f"http://127.0.0.1:{endpoint.sockets[0].getsockname()[1]}/v1",
+                            "protocol": "openai", "network_mode": "direct", "models": [{
+                                "id": "shared:chat", "context_tokens": 131072, "tool_calling": True,
+                                "input_price": "0.25", "currency": "USD",
+                            }]}
+                if identifier == "alpha":
+                    provider["models"].extend({"id": model_id} for model_id in (
+                        "deepseek-4pro", "deepseek-3.5", "deepseek-4.1flash",
+                        "deepseek-2", "deepseek-10", "deepseek-v3", "deepseek-v3.5"))
+                self.assertTrue((await self.request("provider_save", provider=provider, secret=f"test-{identifier}"))["ok"])
+            config = self.workspace / ".harness" / "providers.json"
+            state = json.loads(config.read_text(encoding="utf-8"))
+            state["providers"]["no_key"] = dict(provider, id="no_key", name="Missing credentials")
+            config.write_text(json.dumps(state), encoding="utf-8")
+            catalog = (await self.request("workspace"))["model_catalog"]
+            self.assertEqual([(group["provider_id"], group["provider_name"]) for group in catalog],
+                             [("alpha", "DeepSeek"), ("beta", "Qwen")])
+            self.assertEqual([model["model_id"] for model in catalog[0]["models"]], [
+                "deepseek-10", "deepseek-4.1flash", "deepseek-4pro", "deepseek-3.5",
+                "deepseek-v3.5", "deepseek-v3", "deepseek-2", "shared:chat",
+            ])
+            self.assertEqual((await self.request("workspace"))["current_model"], "provider:alpha:shared:chat")
+            first, second = catalog[0]["models"][-1], catalog[1]["models"][0]
+            self.assertEqual(first, {"provider_id": "alpha", "provider_name": "DeepSeek",
+                                     "model_id": "shared:chat", "display_name": "shared:chat",
+                                     "connection": "provider:alpha:shared:chat", "is_default": True,
+                                     "capabilities": {"tool_use": True, "vision": None, "reasoning": None},
+                                     "context_tokens": 131072,
+                                     "pricing": {"input_price": "0.25", "output_price": "", "currency": "USD", "units": 1000000}})
+            self.assertFalse(second["is_default"])
+            turns = [("alpha", "shared:chat"), ("beta", "shared:chat"), ("alpha", "deepseek-4.1flash")]
+            for index, (identifier, model_id) in enumerate(turns):
+                selection = f"provider:{identifier}:{model_id}"
+                self.assertTrue((await self.request("set_task_model", task=task, model=selection))["ok"])
+                workspace = await self.request("workspace")
+                self.assertEqual(workspace["conversation_models"][str(task)], selection)
+                self.assertTrue((await self.request("submit", task=task, model=selection,
+                                                     prompt=f"turn {index}", request_id=f"switch-{index}"))["ok"])
+                async with asyncio.timeout(8):
+                    while (snapshot := await self.request("snapshot", task=task))["active"]:
+                        await asyncio.sleep(0.01)
+                self.assertIn({"role": "assistant", "content": f"Reply from {identifier}"}, snapshot["messages"])
+            self.assertEqual(calls, [(item, f"bearer test-{item}".encode(), model_id) for item, model_id in turns])
+            events = store.events(task, "run_started")
+            self.assertEqual([(row["data"]["connection"], row["data"]["model"]) for row in events],
+                             [(f"provider:{item}:{model_id}", model_id) for item, model_id in turns])
+            self.assertNotIn("test-alpha", repr(catalog))
 
     async def test_provider_settings_apply_to_next_run_and_keep_key_out_of_workspace(self):
         started = asyncio.Event()

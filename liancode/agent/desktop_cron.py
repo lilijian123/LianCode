@@ -17,7 +17,7 @@ async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None
         return
     models = store.settings("models")
     if providers:
-        models.update(providers.connections())
+        models = providers.connections(models)
     connections = store.settings("cron_connections")
     for scope in store.settings("collaboration:cron"):
         task = store.task_details(scope)

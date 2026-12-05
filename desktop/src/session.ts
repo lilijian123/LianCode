@@ -25,12 +25,21 @@ export type Workspace = {
   project_details?: Record<string, ProjectDetails>;
   tasks: Task[];
   models: Model[];
+  model_catalog: ProviderModelGroup[];
   current_project: string | null;
   selected_conversations: Record<string, number | null>;
+  model_aliases?: Record<string, string>;
   current_model: string | null;
   has_usable_model?: boolean;
   conversation_models?: Record<string, string>;
 };
+type ModelPricing = Pick<Model, 'input_price' | 'output_price' | 'currency' | 'units'>;
+type ProviderCatalogModel = {
+  provider_id: string; provider_name: string; model_id: string; display_name: string; connection: string;
+  is_default: boolean; capabilities: {tool_use: boolean | null; vision: boolean | null; reasoning: boolean | null};
+  context_tokens: number; pricing: ModelPricing;
+};
+type ProviderModelGroup = {provider_id: string; provider_name: string; models: ProviderCatalogModel[]};
 export type Approval = {approval_id: string; description: string; can_reuse?: boolean; reuse_label?: string;
   preview?: {kind: 'diff'; target: string; diff: string}
     | {kind: 'command'; target: string; command: string; risk: string; detail?: string}};
@@ -71,7 +80,7 @@ export function commandHints(extensions: CommandExtensions, query: string) {
 }
 type Tool = ToolCall & {id: string | number};
 type Turn = {prompt: string; answer: string; tools: Tool[]; live: string; direct?: boolean; model?: string;
-  checkpoint?: number; fallback?: boolean; userId?: number; replyId?: number; steering?: string[];
+  checkpoint?: number; fallback?: boolean; connection?: string; userId?: number; replyId?: number; steering?: string[];
   thinking?: string; thinkingMs?: number; thinkingLive?: boolean};
 export type RollbackFile = {path: string; change: '新增' | '修改' | '删除'; conflict: boolean};
 
@@ -132,14 +141,17 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
     const turn = turns[owner];
     if (!turn) continue;
     if (kind === 'run_started') {
-      const started = data as {direct_tool?: string; model?: string} | null;
+      const started = data as {direct_tool?: string; model?: string; connection?: string} | null;
       if (started?.model) turn.model = started.model;
+      if (started?.connection) turn.connection = started.connection;
       if (started?.direct_tool) {
         turn.direct = true;
         turn.answer = '';
       }
     } else if (kind === 'model_fallback') {
-      turn.model = (data as {model: string}).model;
+      const fallback = data as {model: string; connection?: string};
+      turn.model = fallback.model;
+      turn.connection = fallback.connection;
       turn.fallback = true;
     } else if (kind === 'round_checkpoint') {
       const run = (data as {run: number}).run;
