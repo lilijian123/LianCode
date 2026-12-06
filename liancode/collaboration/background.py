@@ -1,6 +1,7 @@
 import asyncio
 from uuid import uuid4
 
+from .active import WorkStopped
 from .records import Records, stamp
 
 
@@ -27,6 +28,8 @@ class BackgroundJobs:
         except asyncio.CancelledError:
             self._finish(key, "cancelled", "已取消")
             raise
+        except WorkStopped:
+            self._finish(key, "cancelled", "已取消")
         except Exception as error:
             self._finish(key, "failed", str(error))
         else:

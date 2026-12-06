@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
-  AppWindow, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, Code2, Coins, Database, FolderOpen, FolderPlus, FolderTree, GitCompareArrows,
+  AppWindow, ArrowDown, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, Code2, Coins, Database, FolderOpen, FolderPlus, FolderTree, GitCompareArrows,
   Layers, MessageCircle, Moon, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Settings, ShieldAlert, ShieldCheck, ShieldQuestion,
   Square, Sun, Terminal, Trash2, X,
 } from 'lucide-react';
@@ -17,7 +18,7 @@ import type { SaveSetting, SettingsSection, SettingsValues } from './settings-pa
 import { ModelMetadata } from './model-metadata';
 import { ModelPicker } from './model-picker';
 import { modelPickerGroups } from './model-picker-data';
-import { DropdownMenu, InfoPopover, MenuItems, Popover, SelectMenu } from './overlays';
+import { ConfirmDialog, DropdownMenu, InfoPopover, MenuItems, Popover, SelectMenu } from './overlays';
 import type { Anchor } from './overlay-data';
 import { CommandPalette } from './command-palette';
 import type { Command } from './command-palette';
@@ -26,12 +27,16 @@ import type { FilePreview } from './project-files';
 import { historyStep } from './workbench-shortcuts';
 import { ApprovalCard } from './approval';
 import { CodeBlock } from './code-block';
+import { ContextGauge } from './context-gauge';
+import { DoctorCard } from './doctor-card';
+import { BackgroundWorkBar } from './background-work';
+import type { DoctorReport } from './doctor-card';
 import { codeReferences } from './conversation-content';
 import { attachmentKind, attachmentLimit, mentionAt, mentionKey, replaceMention } from './composer-context';
 import type { Attachment, Mention, Reference } from './composer-context';
 import { WorkspaceEditor } from './workspace-editor';
 import { FREE_PROJECT, WorkspaceTree } from './workspace-tree';
-import { ToolTranscript, TurnTools } from './activity';
+import { LiveToolPanel, TurnTools } from './activity';
 import { toolActivitySummary } from './activity-data';
 import { ExtensionsPanel, MemoryPanel } from './extensions';
 import { ToolsPanel } from './tools';
@@ -39,11 +44,15 @@ import { ThemeProvider, useTheme } from './theme';
 import { Titlebar } from './titlebar';
 import type { Pane } from './panels';
 import { buildConversation, commandHints, mergeSessionFrame } from './session';
-import { conversationMetrics, conversationModel, sessionSpend, spendingAlerts } from './conversation-metrics';
+import { compactOutcome, conversationMetrics, conversationModel, sessionSpend, spendingAlerts } from './conversation-metrics';
 import type { CommandExtensions, ProjectDetails, RollbackFile, SessionEvent, SessionFrame, SessionView, Task, Workspace } from './session';
 import './styles.css';
+import { useConversationScroll } from './workbench-motion';
+import { useWorkbenchToast, WorkbenchToasts } from './workbench-toast';
+import './workbench-motion.css';
 
 const errorLabels: Record<string, string> = {
+  background_work_inactive: '这个后台任务已结束或不在当前对话中',
   task_not_found: '找不到该对话',
   invalid_request: '请求数据无效，请检查输入',
   approval_not_pending: '这条审批已经结束',
@@ -70,9 +79,9 @@ type WorkspaceMenu = {point: Anchor; project: string; task?: Task};
 type WorkspaceAction = {kind: 'move' | 'delete' | 'delete-project'; project: string; task?: number; title: string};
 const noEvents: SessionEvent[] = [];
 const startupIcon = new URL('../src-tauri/icons/icon.png', import.meta.url).href;
+const starterPrompts = ['梳理项目结构', '检查近期变更', '运行项目测试'];
 const managementItems = {extensions: '扩展', memory: '记忆', catalog: '工具', automation: '自动化', results: '工具结果'} as const;
 type ManagementPage = keyof typeof managementItems;
-const tokenCount = new Intl.NumberFormat('en', {notation: 'compact', maximumFractionDigits: 1});
 
 type Startup = {phase: 'booting' | 'connecting' | 'loading_data' | 'ready'} | {phase: 'error'; message: string};
 type ServiceLog = {op: string; code: string; time?: number; elapsed_ms?: number};
@@ -121,6 +130,10 @@ function App() {
   const [draftModel, setDraftModel] = useState<string>();
   const [savingModel, setSavingModel] = useState(false);
   const [session, setSession] = useState<SessionView | null>(null);
+  const [compactRequest, setCompactRequest] = useState<{task: number; id: string} | null>(null);
+  const [doctorPending, setDoctorPending] = useState<{task: number | null; project: string} | null>(null);
+  const [doctorReports, setDoctorReports] = useState<{task: number | null; project: string; report: DoctorReport}[]>([]);
+  const [clearConfirm, setClearConfirm] = useState(false);
   const [connected, setConnected] = useState(false);
   const [startup, setStartup] = useState<Startup>({phase: 'booting'});
   const [startupAttempt, setStartupAttempt] = useState(0);
@@ -165,8 +178,8 @@ function App() {
   const composer = useRef<HTMLTextAreaElement>(null);
   const workspaceMenuAnchor = useRef<HTMLElement>(null);
   const history = useRef<NonNullable<ReturnType<typeof historyStep>>['cursor']>(null);
-  const conversation = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
+  const {notices, notify, dismiss} = useWorkbenchToast();
+  const notifiedCompaction = useRef<string | null>(null);
   const watching = useRef(task);
   watching.current = task;
   const watchingProject = useRef(project);
@@ -313,6 +326,17 @@ function App() {
     (latestRun?.connection && aliases?.[latestRun.connection]) || latestRun?.connection) : '';
   const selectedModel = workspace?.models.find(item => item.name === model);
   const metrics = conversationMetrics(events, selectedModel, aliases);
+  const compactTracking = compactRequest?.task === task ? compactRequest : null;
+  const compactResult = compactTracking && compactOutcome(events, compactTracking.id);
+  const compaction = compactResult?.outcome ?? null;
+  const savedTokens = compactResult?.savedTokens ?? 0;
+  const compactBusy = Boolean(compactTracking && !compaction);
+  useEffect(() => {
+    if (compaction === 'saved' && compactTracking && notifiedCompaction.current !== compactTracking.id) {
+      notifiedCompaction.current = compactTracking.id;
+      notify(savedTokens ? `已压缩摘要 · 约节省 ${savedTokens.toLocaleString('zh-CN')} Token` : '已压缩摘要');
+    }
+  }, [compaction, compactTracking, notify, savedTokens]);
   const spend = sessionSpend(events);
   const compactSpend = spend.fees.size === 1 ? [...spend.fees].map(([currency, cost]) =>
     /^[A-Za-z]{3}$/.test(currency)
@@ -346,12 +370,33 @@ function App() {
     : (outcome?.data as {status?: string} | undefined)?.status ?? '就绪';
   const currentTask = workspace?.tasks.find(item => item.id === task);
   const projectName = (path: string) => path === FREE_PROJECT ? '自由对话' : workspace?.project_details?.[path]?.name ?? baseName(path);
+  const projectDetails = project && project !== FREE_PROJECT ? workspace?.project_details?.[project] : undefined;
+  const projectPath = project && project !== FREE_PROJECT ? projectDetails?.path ?? project : '';
+  const sourceCount = projectDetails?.sources.length ?? 0;
   const turns = currentSession ? buildConversation(currentSession.snapshot.messages, events, active,
     currentSession.snapshot.message_ids) : [];
   const retryableReply = status === '失败' && latestRunEvent && events.findLast(event => event.seq > latestRunEvent.seq &&
     (event.kind === 'model_incomplete' || event.kind === 'model_format_retry'));
   const pendingPrompt = pending?.task === task && turns.length <= pending.previousTurns ? pending.prompt : '';
-  const empty = turns.length === 0 && !pendingPrompt;
+  const showDoctorPending = doctorPending?.task === task && doctorPending.project === project;
+  const reports = new Map(doctorReports.filter(item => item.task === task && item.project === project)
+    .map(item => [item.report.id, item.report]));
+  for (const event of events) {
+    if (event.kind === 'doctor_report') {
+      const report = event.data as DoctorReport;
+      reports.set(report.id, report);
+    }
+  }
+  const doctorsByTurn = new Map<number, DoctorReport[]>();
+  for (const report of reports.values()) {
+    const index = turns.findLastIndex(turn => turn.userId !== undefined && turn.userId <= report.after_message_id);
+    const group = doctorsByTurn.get(index) ?? [];
+    group.push(report);
+    doctorsByTurn.set(index, group);
+  }
+  const empty = turns.length === 0 && !pendingPrompt && !reports.size && !showDoctorPending;
+  const {conversation, content, follow, detached, scroll, pause, restore, returnToTail} =
+    useConversationScroll(task, project, startup.phase === 'ready', settings, empty);
 
   useEffect(() => {
     history.current = null;
@@ -392,12 +437,6 @@ function App() {
   useEffect(() => {
     document.getElementById(`context-options-${contextIndex}`)?.scrollIntoView({block: 'nearest'});
   }, [contextIndex, contextItems]);
-
-  useEffect(() => {
-    if (stickToBottom.current && conversation.current) {
-      conversation.current.scrollTop = conversation.current.scrollHeight;
-    }
-  }, [session, task, pending]);
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -461,9 +500,6 @@ function App() {
     setAttachments([]);
     setAttachmentError('');
     setMention(null);
-    if (watching.current !== nextTask) {
-      stickToBottom.current = true;
-    }
     setDraftModel(undefined);
     setTask(nextTask);
     setProject(nextProject);
@@ -478,9 +514,74 @@ function App() {
     }
   }
 
+  useEffect(() => {
+    if (startup.phase !== 'ready') return;
+    let mounted = true;
+    async function openNotification() {
+      try {
+        const target = await invoke<number | null>('take_notification_target');
+        if (target === null || !mounted) return;
+        const current = await request<Workspace>({op: 'workspace'});
+        if (!mounted) return;
+        const destination = current.tasks.find(item => item.id === target);
+        if (!destination) return;
+        setWorkspace(current);
+        setSettings(false);
+        await select(destination.project, target);
+      } catch (error) {
+        if (mounted) showError(error);
+      }
+    }
+    const listener = listen('desktop-notification-open', () => void openNotification());
+    void listener.then(() => {if (mounted) void openNotification();}).catch(showError);
+    return () => {
+      mounted = false;
+      void listener.then(unlisten => unlisten(), () => {});
+    };
+  }, [startup.phase]);
+
+  function clearConversation() {
+    setClearConfirm(false);
+    setDoctorReports(previous => previous.filter(item => item.task !== null || item.project !== project));
+    setPrompt(previous => previous.trim() === '/clear' ? '' : previous);
+    history.current = null;
+    void select(project, null);
+    composer.current?.focus();
+  }
+
+  async function runDoctor() {
+    if (doctorPending) return false;
+    const scope = {task, project};
+    setDoctorPending(scope);
+    setRequestError('');
+    setPrompt(previous => previous.trim() === '/doctor' ? '' : previous);
+    try {
+      const {report, persisted} = await request<{report: DoctorReport; persisted: boolean}>({op: 'doctor', task});
+      if (!persisted) setDoctorReports(previous => [...previous.slice(-9), {...scope, report}]);
+      if (watching.current === task && watchingProject.current === project) returnToTail();
+      return true;
+    } catch (error) {
+      if (watching.current === task && watchingProject.current === project) showError(error);
+      return false;
+    } finally {
+      setDoctorPending(null);
+    }
+  }
+
   function addProject() {
     setEditor({create: true, initial: {name: '', path: '', sources: []}});
   }
+
+  const projectChoices = project === FREE_PROJECT ? [
+    ...(workspace?.projects ?? []).map(path => ({
+      value: path, label: projectName(path), icon: <FolderOpen size={15}/>,
+      run: () => {
+        void select(path, null);
+        window.requestAnimationFrame(() => composer.current?.focus());
+      },
+    })),
+    {value: '', label: '添加项目', icon: <FolderPlus size={15}/>, run: addProject},
+  ] : [];
 
   async function initializeWorkspace(free: boolean) {
     if (free) {
@@ -501,7 +602,7 @@ function App() {
   function openSettings(section: SettingsSection = 'general') {
     if (!settings) settingsReturn.current = {
       scroll: conversation.current?.scrollTop ?? 0,
-      stick: stickToBottom.current,
+      stick: follow.current,
       focus: document.activeElement instanceof HTMLElement && !picker ? document.activeElement : composer.current,
     };
     setCommands(null);
@@ -517,8 +618,7 @@ function App() {
     setSettings(false);
     requestAnimationFrame(() => {
       if (!previous) return;
-      if (conversation.current) conversation.current.scrollTop = previous.stick ? conversation.current.scrollHeight : previous.scroll;
-      stickToBottom.current = previous.stick;
+      restore(previous.scroll, previous.stick);
       if (previous.focus?.isConnected) previous.focus.focus({preventScroll: true});
       else composer.current?.focus({preventScroll: true});
     });
@@ -640,9 +740,27 @@ function App() {
   }
 
   async function send(input = prompt, direct?: {name: string; arguments: Record<string, unknown>},
-                      includeAttachments = false, activeMode = 'queue') {
-    const included = includeAttachments ? attachments : [];
+                      includeAttachments = false, activeMode = 'queue', compact = false) {
+    const commandText = !direct ? input.trim() : '';
+    if (connected && (commandText === '/doctor' || commandText === '/clear')) {
+      setCommands(null);
+      setMention(null);
+      if (commandText === '/doctor') return runDoctor();
+      if (!project || active || submitting || responding || showDoctorPending) {
+        setRequestError(!project ? '请先打开项目或自由对话' : '请等待当前操作结束后再开启新对话');
+        return false;
+      }
+      if (attachments.length) setClearConfirm(true);
+      else clearConversation();
+      return true;
+    }
+    const compactionRequest = commandText === '/compact';
+    const included = includeAttachments && !compactionRequest ? attachments : [];
     const text = input.trim() || (included.length ? '请查看本轮附加的上下文。' : '');
+    if (compactionRequest && (active || task === null)) {
+      setRequestError(active ? '请等待当前任务结束后再压缩摘要' : '请先选择要压缩的对话');
+      return false;
+    }
     if (!connected || !text || !project || !model || submitting || savingModel || (!active && setup)) return false;
     if (active && (direct || included.length)) {
       setAttachmentError('运行中的补充指令支持文本。附件可在下一次手动发送时使用。');
@@ -661,6 +779,7 @@ function App() {
     try {
       if (active && destination !== null) {
         await request({op: activeMode, task: destination, prompt: text});
+        if (watching.current === destination) returnToTail();
         history.current = null;
         setPrompt(previous => previous.trim() === text ? '' : previous);
         return true;
@@ -674,11 +793,12 @@ function App() {
           selected_conversations: {...data.selected_conversations, [project]: created.id}});
         setTask(destination);
       }
-      stickToBottom.current = true;
+      if (compactionRequest) setCompactRequest({task: destination, id});
       setPending({task: destination, id, prompt: text, previousTurns: turns.length});
       await request({op: 'submit', task: destination, prompt: text, model, permission_mode: permissionMode,
         ...(direct && {direct}), ...(included.length > 0 && {attachments: included}), request_id: id});
-      if (!direct) {
+      if (watching.current === destination) returnToTail();
+      if (!direct && !compact) {
         history.current = null;
         setPrompt(previous => previous.trim() === text ? '' : previous);
       }
@@ -687,6 +807,7 @@ function App() {
       return true;
     } catch (error) {
       setPending(previous => previous?.id === id ? null : previous);
+      if (compactionRequest) setCompactRequest(previous => previous?.id === id ? null : previous);
       showError(error);
       return false;
     } finally {
@@ -723,7 +844,6 @@ function App() {
       setEditMessage(null);
       setAttachments([]);
       setMention(null);
-      stickToBottom.current = true;
       if (result.prompt) {
         const id = crypto.randomUUID();
         setPending({task: created.id, id, prompt: result.prompt, previousTurns: -1});
@@ -779,6 +899,7 @@ function App() {
     try {
       await request({op: 'rollback_apply', task: undo.task, run: undo.run});
       setUndo(null);
+      notify('已回滚文件');
     } catch (error) {
       setUndo({...undo, error: error instanceof Error ? error.message : String(error)});
     } finally {
@@ -787,23 +908,28 @@ function App() {
   }
 
   const slashInput = /^\/[^\n]*$/.test(prompt);
+  const localInput = prompt.trim() === '/doctor' || prompt.trim() === '/clear';
   useEffect(() => {
-    if (!slashInput || !project || !connected) return;
+    if (!slashInput || !connected) return;
     let current = true;
+    setCommandIndex(0);
+    setCommands({});
+    if (!project) return;
     request<{extensions: CommandExtensions}>({op: 'list_extensions', project, task})
-      .then(data => {if (current) {setCommandIndex(0); setCommands(data.extensions);}})
-      .catch(error => {if (current) showError(error);});
+      .then(data => {if (current) setCommands(previous => previous ? data.extensions : previous);})
+      .catch(() => {});
     return () => {current = false;};
   }, [slashInput, project, task, connected]);
 
   async function openCommands() {
     if (commands) {setCommands(null); return;}
+    setCommandIndex(0);
+    setCommands({});
+    if (!project || !connected) return;
     try {
       const data = await request<{extensions: CommandExtensions}>({op: 'list_extensions', project, task});
-      setCommands(data.extensions);
-    } catch (error) {
-      showError(error);
-    }
+      setCommands(previous => previous ? data.extensions : previous);
+    } catch { /* Built-ins remain available if extension listing fails. */ }
   }
 
   async function refreshModels() {
@@ -814,8 +940,10 @@ function App() {
   }
 
   async function changeModel(value: string) {
+    if (value === model) return;
     if (task === null) {
       setDraftModel(value);
+      notify('模型已切换');
       return;
     }
     setSavingModel(true);
@@ -823,6 +951,7 @@ function App() {
       await request({op: 'set_task_model', task, model: value});
       setWorkspace(previous => previous && {...previous,
         conversation_models: {...previous.conversation_models, [task]: value}});
+      notify('模型已切换');
     } catch (error) {
       showError(error);
     } finally {
@@ -968,18 +1097,50 @@ function App() {
         </div>
       </header>
 
-      <div className={`conversation ${empty ? 'empty' : ''}`} ref={conversation} onScroll={event => {
-        const element = event.currentTarget;
-        stickToBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 64;
-      }}>
+      {task !== null && !settings && <BackgroundWorkBar key={task} jobs={currentSession?.snapshot.background_work ?? []}
+        events={events} connected={connected} stop={async id => {
+          try {await request({op: 'background_work_stop', task, id});}
+          catch (error) {showError(error);}
+        }}/>}
+
+      <div className="conversation-viewport">
+      <div className={`conversation ${empty ? 'empty' : ''}`} ref={conversation} onScroll={scroll}
+        aria-label="对话内容" tabIndex={0}
+        onWheel={event => {if (event.deltaY < 0 && !event.ctrlKey) pause();}}
+        onKeyDown={event => {
+          if (event.currentTarget === event.target && ['ArrowUp', 'PageUp', 'Home'].includes(event.key)) pause();
+        }}>
         {setup && <Onboarding modelReady={modelReady} projectReady={projectReady}
           pick={() => initializeWorkspace(false)} free={() => initializeWorkspace(true)} openModels={() => openSettings('providers')}/>}
-        {empty && !setup && <section className="welcome">
-          <h1>{project === FREE_PROJECT ? '自由对话' : project ? '新建对话' : '打开工作台'}</h1>
-          {!project && workspace && <button className="primary-button" onClick={() => void addProject()}><FolderPlus size={16}/> 添加项目</button>}
-          {project && !model && <button className="primary-button" onClick={() => openSettings('providers')}><Settings size={16}/> 配置模型</button>}
+        {empty && !setup && (task === null || currentSession) && <section className="welcome conversation-welcome">
+          {project === FREE_PROJECT ? <>
+            <img className="conversation-welcome-icon" src={startupIcon} alt=""/>
+            <h1>我们要构建什么？</h1>
+            <p>当前为自由对话模式</p>
+            <DropdownMenu label="绑定项目" trigger={<><FolderPlus size={15}/>绑定项目</>} items={projectChoices}/>
+          </> : project ? <>
+            <span className="conversation-welcome-icon" aria-hidden="true"><FolderOpen size={23}/></span>
+            <h1>你想在 <strong>{projectName(project)}</strong> 中构建什么？</h1>
+            <p className="welcome-project-path" title={projectPath}>
+              {projectPath.length > 44 ? `…${projectPath.slice(-43)}` : projectPath}
+            </p>
+            <div className="starter-prompts">
+              {starterPrompts.map(text => <button key={text} type="button" onClick={() => {
+                setPrompt(previous => previous.trim() ? `${previous}\n${text}` : text);
+                setCommands(null);
+                setMention(null);
+                history.current = null;
+                composer.current?.focus();
+              }}>{text}</button>)}
+            </div>
+          </> : <>
+            <h1>打开工作台</h1>
+            {workspace && <button type="button" className="primary-button" onClick={addProject}><FolderPlus size={16}/> 添加项目</button>}
+          </>}
+          {project && !model && <button type="button" className="primary-button" onClick={() => openSettings('providers')}><Settings size={16}/> 配置模型</button>}
         </section>}
-        {!empty && <div className="turns">
+        {!empty && <div className="turns" ref={content}>
+          {doctorsByTurn.get(-1)?.map(report => <DoctorCard key={report.id} report={report}/>)}
           {turns.map((turn, index) => <section className="turn" key={turn.userId ?? index}>
             <div className="user-message"><span>你</span><div>{turn.prompt}</div>
               {turn.userId !== undefined && <button type="button" className="icon-button edit-message" title="编辑并重新发送"
@@ -1014,24 +1175,27 @@ function App() {
                   <ReactMarkdown remarkPlugins={[remarkGfm, codeReferences]} skipHtml disallowedElements={['img']}
                     components={{
                       a: ({children, href}) => <span className="markdown-link" title={href}>{children}</span>,
-                      pre: ({children}) => <CodeBlock openFile={path => void openProjectFile(path)}>{children}</CodeBlock>,
+                      pre: ({children}) => <CodeBlock openFile={path => void openProjectFile(path)}
+                        onCopied={() => notify('已复制')}>{children}</CodeBlock>,
                     }}>{turn.answer}</ReactMarkdown>
                 </div>}
               </div>}
+            {doctorsByTurn.get(index)?.map(report => <DoctorCard key={report.id} report={report}/>)}
           </section>)}
           {pendingPrompt && <section className="turn"><div className="user-message"><span>你</span><div>{pendingPrompt}</div></div>
             <div className="assistant-label"><span><Code2 size={15}/></span> Harness <i className="running-dot"/></div>
           </section>}
+          {showDoctorPending && <p role="status" className="doctor-card">正在体检…</p>}
         </div>}
       </div>
+      {detached && !empty && <button type="button" className="conversation-jump" onClick={() => {
+        conversation.current?.focus({preventScroll: true});
+        returnToTail();
+      }}><ArrowDown size={14}/> 回到底部 <i aria-hidden="true"/></button>}
+      </div>
 
-      {transcript && task !== null && <section id="live-tool-panel" className="live-tool-panel" key={task} aria-label="实时工具详情">
-        <header><strong><Terminal size={15}/> 实时工具详情</strong>
-          <button className="secondary-button" onClick={() => setPane('activity')}>查看全部工具调用</button>
-          <button className="icon-button" aria-label="关闭工具详情" onClick={() => setTranscript(false)}><X size={15}/></button>
-        </header>
-        <ToolTranscript events={events} live/>
-      </section>}
+      {task !== null && <LiveToolPanel key={task} open={transcript} events={events}
+        close={() => setTranscript(false)} openActivity={() => setPane('activity')}/>}
 
       <div className="compose-area">
         <div className="compose-stack">
@@ -1101,11 +1265,11 @@ function App() {
             </ul>}
             {attachmentError && <p className="attachment-error" role="status">{attachmentError}</p>}
             <textarea aria-label="消息" placeholder={active ? '输入补充说明，回车加入下一轮…'
-              : project ? '输入消息，@ 引用…' : '打开项目'} rows={1} ref={composer}
+              : setup || !project ? '输入 /doctor 检查环境…' : '输入消息，@ 引用…'} rows={1} ref={composer}
               aria-controls={mention ? 'context-options' : commands ? 'slash-options' : undefined}
               aria-activedescendant={mention && contextItems.length ? `context-options-${contextIndex}`
                 : commands && hintIndex >= 0 ? `slash-options-${hintIndex}` : undefined}
-              value={prompt} disabled={!project || (!active && setup)}
+              value={prompt}
               onChange={event => {
                 history.current = null;
                 setCommandIndex(0);
@@ -1122,6 +1286,11 @@ function App() {
               }}
               onKeyDown={event => {
                 if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+                if (event.key === 'Enter' && !event.shiftKey && (localInput || prompt.trim() === '/compact')) {
+                  event.preventDefault();
+                  void send(prompt, undefined, true);
+                  return;
+                }
                 if (!event.shiftKey && event.key === 'Tab' && (mention || commands)) {
                   const target = mention ? (contextItems.length ? `context-options-${contextIndex}` : '')
                     : hintIndex >= 0 ? `slash-options-${hintIndex}` : '';
@@ -1175,7 +1344,7 @@ function App() {
               }}/>
             <div className="composer-toolbar">
               <button ref={commandTrigger} type="button" className="icon-button" aria-label="可用指令" title="可用指令"
-                disabled={!project} aria-expanded={commands !== null} onClick={() => void openCommands()}><Terminal size={16}/></button>
+                disabled={!connected} aria-expanded={commands !== null} onClick={() => void openCommands()}><Terminal size={16}/></button>
               {modelGroups.length ? <ModelPicker groups={modelGroups} value={model}
                 disabled={submitting || active || savingModel} onChange={value => void changeModel(value)}
                 onOpen={() => void refreshModels().catch(showError)}/>
@@ -1192,30 +1361,38 @@ function App() {
                 <ModelMetadata model={selectedModel}/>
               </InfoPopover>}
               <span className="composer-spacer"/>
-              {active ? <>
+              {active && <>
                 <button type="submit" className="secondary-button" aria-label="加入下一轮"
                   disabled={!connected || !prompt.trim() || submitting}>排队</button>
                 <button type="button" className="secondary-button" disabled={!connected || !prompt.trim() || submitting}
                   onClick={() => void send(prompt, undefined, true, 'steer')}>转向</button>
-                <button type="button" className="send-button" disabled={!connected || responding} aria-label="停止执行"
-                  title="停止执行" onClick={() => void command({op: 'stop'})}><Square size={15} fill="currentColor"/></button>
-              </>
-                : <button className="send-button" disabled={!connected || setup || !project || !model || (!prompt.trim() && !attachments.length) || submitting || savingModel}
-                  title="发送消息 (Enter)" aria-label="发送消息"><ArrowUp size={19}/></button>}
+              </>}
+              <button type={active ? 'button' : 'submit'} className="send-button" data-running={active}
+                disabled={!connected || (active ? responding : localInput ? Boolean(doctorPending && prompt.trim() === '/doctor') :
+                  setup || !project || !model || (!prompt.trim() && !attachments.length) || submitting || savingModel)}
+                aria-label={active ? '停止执行' : '发送消息'} title={active ? '停止执行' : '发送消息 (Enter)'}
+                onClick={active ? () => void command({op: 'stop'}) : undefined}>
+                <ArrowUp className="send-arrow" size={19} aria-hidden="true"/>
+                <Square className="send-stop" size={15} fill="currentColor" aria-hidden="true"/>
+              </button>
             </div>
           </form>
           <footer className="compose-status compact-status">
             <span role="status" title={connected ? status : '正在重连本地服务'}><i className={active && connected ? 'live' : ''}/>
               {!connected ? '重连中' : active && !approval ? '运行中' : status}</span>
-            {task !== null && <button className="icon-button" type="button" aria-expanded={transcript} aria-keyshortcuts="Control+T"
+            {task !== null && <button className="icon-button" type="button" aria-expanded={transcript} aria-controls="live-tool-panel" aria-keyshortcuts="Control+T"
               aria-label="实时工具详情" title="实时工具详情 (Ctrl+T)" onClick={() => setTranscript(!transcript)}><Terminal size={14}/></button>}
-            {selectedModel && <button type="button" className="usage-badges" onClick={() => setPane('usage')}
-              aria-label="查看用量" title={`上下文、缓存及费用 · ${spend.label}`}>
-              <span><Layers size={12}/>{metrics.input === null ? '—' : `${metrics.estimated ? '≈' : ''}${tokenCount.format(metrics.input)}`}
-                {' / '}{metrics.limit === null ? '—' : tokenCount.format(metrics.limit)}</span>
-              <span><Database size={12}/>Hit {metrics.cache === null ? '—' : `${Math.round(metrics.cache)}%`}</span>
-              <span><Coins size={12}/>{compactSpend}</span>
-            </button>}
+            {selectedModel && <>
+              {!settings && <ContextGauge key={task ?? 'draft'} metrics={metrics} threshold={preferences?.compact_percent ?? currentSession?.snapshot.compact_percent}
+                canCompact={connected && currentSession !== null && !active && !submitting && !savingModel && !compactBusy}
+                busy={compactBusy} outcome={compaction === 'saved' ? null : compaction}
+                compact={() => void send('/compact', undefined, false, 'queue', true)}/>}
+              <button type="button" className="usage-badges" onClick={() => setPane('usage')}
+                aria-label="查看用量" title={`缓存及费用 · ${spend.label}`}>
+                <span><Database size={12}/>Hit {metrics.cache === null ? '—' : `${Math.round(metrics.cache)}%`}</span>
+                <span><Coins size={12}/>{compactSpend}</span>
+              </button>
+            </>}
             <span className="composer-spacer"/>
             {(searchDiagnostic?.message || budgetAlerts.length > 0 || selectedModel?.tool_calling === false) &&
               <InfoPopover label="状态提醒" trigger={<><CircleAlert size={14}/>
@@ -1231,6 +1408,13 @@ function App() {
               {!active && <button type="button" disabled={!connected || responding}
                 onClick={() => void command({op: 'queue_next'})}>运行下一条</button>}
             </InfoPopover>}
+            {projectPath ? <span className="workspace-location">
+              <FolderOpen size={13} aria-hidden="true"/>
+              <span className="workspace-location-path" title={projectPath}>{projectPath}</span>
+              {sourceCount > 0 && <span className="workspace-location-sources">+{sourceCount} 个附加源</span>}
+            </span> : project === FREE_PROJECT && <DropdownMenu label="未绑定项目目录"
+              trigger={<><FolderOpen size={13} aria-hidden="true"/>未绑定项目目录</>} items={projectChoices}
+              side="up" alignEnd className="workspace-location"/>}
           </footer>
         </div>
       </div>
@@ -1342,6 +1526,9 @@ function App() {
     {(management === 'catalog' || management === 'results' || management === 'automation') && project &&
       <ToolsPanel view={management} project={project} task={task} model={model} active={active || submitting} events={events}
         request={request} submit={send} close={() => setManagement(null)}/>}
+    <WorkbenchToasts notices={notices} dismiss={dismiss}/>
+    {clearConfirm && <ConfirmDialog title="开启新对话" action="继续" message="旧对话会保留。本轮尚未发送的附件将移除。"
+      cancel={() => setClearConfirm(false)} confirm={clearConversation}/>}
   </div>;
 }
 

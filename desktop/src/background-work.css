@@ -1,0 +1,54 @@
+.background-work-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 5px 9px;
+  min-width: 0;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  font-size: 12px;
+}
+.background-work-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.background-work-toggle:hover, .background-work-pill:hover, .background-work-stop:hover:not(:disabled) {background: var(--bg-hover);}
+.background-work-toggle > svg:first-child, .background-work-pill > svg {color: var(--accent); flex: none;}
+.background-work-toggle strong {padding: 1px 4px; color: var(--accent); background: var(--bg-active); border-radius: 4px;}
+.background-work-toggle[aria-expanded="true"] > svg:last-child {transform: rotate(180deg);}
+.background-work-items {margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 4px; min-width: 0;}
+.background-work-items li {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-surface);
+}
+.background-work-pill {display: flex; align-items: center; gap: 5px; min-width: 0; padding: 3px 6px; border-radius: 6px 0 0 6px;}
+.background-work-pill :is(strong, span) {max-width: 18ch; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;}
+.background-work-pill :is(span, time) {color: var(--muted);}
+.background-work-pill time {font-variant-numeric: tabular-nums;}
+.background-work-stop {white-space: nowrap; padding: 0 5px; border-left: 1px solid var(--border-subtle); border-radius: 0 6px 6px 0; color: var(--alert);}
+.background-work-log .modal-header {justify-content: flex-start;}
+.background-work-log .modal-header h2 {overflow-wrap: anywhere;}
+.background-work-log .modal-header button {margin-left: auto;}
+.background-work-log pre {
+  max-height: 50vh;
+  overflow: auto;
+  margin: 8px 0;
+  padding: 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--code-size, 12px);
+}

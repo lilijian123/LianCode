@@ -39,6 +39,52 @@ class TemporaryKeyring(KeyringBackend):
 
 
 class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_doctor_reports_write_contention_without_submitting_model_messages(self):
+        requests = []
+
+        async def serve(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                method, path, _ = headers.splitlines()[0].split()
+                requests.append((method, path.split(b"?")[0]))
+                payload = b'{"results":[]}' if path.startswith(b"/meta/") else b'{"data":[]}'
+                writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: "
+                             + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        store = Store(self.database)
+        task = store.new_task(str(self.project), "体检")
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as server:
+            url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            provider = {"id": "doctor", "name": "Fixture", "preset": "custom-openai", "protocol": "openai",
+                        "endpoint": url + "/vendor", "network_mode": "direct", "models": [{"id": "test"}]}
+            self.assertTrue((await self.request("provider_save", provider=provider, secret="fixture-doctor-key"))["ok"])
+            store.save("network", "searxng_url", url + "/meta")
+            with closing(sqlite3.connect(self.database)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                busy = await self.request("doctor", task=task)
+                self.assertTrue(busy["ok"])
+                self.assertFalse(busy["persisted"])
+                row = next(row for row in busy["report"]["checks"] if row["id"] == "sqlite")
+                self.assertEqual(row["status"], "warning")
+                writer.rollback()
+            result = await self.request("doctor", task=task)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["persisted"])
+        report = result["report"]
+        checks = {row["id"]: row for row in report["checks"]}
+        self.assertEqual(checks["sqlite"]["status"], "ok")
+        self.assertEqual(checks["provider:doctor"]["status"], "ok")
+        self.assertEqual(checks["search"]["status"], "ok")
+        self.assertNotIn("fixture-doctor-key", repr(report))
+        self.assertEqual(store.events(task, "doctor_report")[0]["data"], report)
+        self.assertEqual(store.messages(task), [])
+        self.assertEqual(store.events(task, "run_started"), [])
+        self.assertCountEqual(requests, [(b"GET", b"/vendor/models"), (b"GET", b"/meta/search")] * 2)
+
     async def asyncSetUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -10,6 +10,7 @@ fn main() {
         "snap_button_owner",
         "desktop_session_stream",
         "desktop_stop_stream",
+        "take_notification_target",
         "pick_project",
         "save_diagnostics",
         "open_workbench_window",

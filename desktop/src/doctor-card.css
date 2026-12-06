@@ -1,0 +1,24 @@
+.doctor-card {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: 12px;
+}
+.doctor-card header {display: flex; align-items: center; gap: 6px;}
+.doctor-card header svg {color: var(--accent);}
+.doctor-card header small {margin-left: auto;}
+.doctor-card small, .doctor-card summary {color: var(--muted);}
+.doctor-card summary {cursor: pointer;}
+.doctor-checks {display: grid; gap: 7px; margin: 0; padding: 0; list-style: none;}
+.doctor-card details .doctor-checks {margin-top: 7px;}
+.doctor-checks li {display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 2px 6px;}
+.doctor-checks i {width: 6px; height: 6px; border-radius: 50%; background: var(--success);}
+.doctor-checks [data-status="warning"] i {background: var(--warning);}
+.doctor-checks [data-status="error"] i {background: var(--alert);}
+.doctor-checks p {grid-column: 2 / -1; margin: 0; color: var(--muted); overflow-wrap: anywhere;}
+.doctor-checks p span {display: block;}

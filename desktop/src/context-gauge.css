@@ -1,0 +1,37 @@
+.context-gauge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-surface);
+  color: var(--muted);
+}
+.context-gauge:is(:hover, [aria-expanded="true"]) {background: var(--bg-active);}
+.context-ring-track {stroke: var(--border-strong);}
+.context-ring-fill {stroke: var(--accent); transition: stroke 160ms ease, stroke-dasharray 160ms ease;}
+.context-gauge[data-tone="neutral"] .context-ring-fill {visibility: hidden;}
+.context-gauge[data-tone="warning"] .context-ring-fill {stroke: var(--warning);}
+.context-gauge[data-tone="critical"] .context-ring-fill {stroke: var(--alert);}
+.overlay-panel.context-popover {width: min(288px, calc(100vw - 24px));}
+.context-content {display: grid; gap: 10px; padding: 8px; font-size: 12px;}
+.context-content :is(header, footer, .context-legend > div) {display: flex; align-items: center; justify-content: space-between; gap: 8px;}
+.context-content small {color: var(--muted);}
+.context-content p {margin: 0;}
+.context-segments {display: flex; height: 7px; overflow: hidden; border-radius: 5px; background: var(--bg-surface);}
+.context-segments span, .context-legend i {background: var(--section-tone);}
+.context-content [data-section="system_and_rules"] {--section-tone: var(--accent);}
+.context-content [data-section="memory"] {--section-tone: var(--success);}
+.context-content [data-section="history"] {--section-tone: var(--faint);}
+.context-content [data-section="tool_outputs"] {--section-tone: var(--warning);}
+.context-content [data-section="remaining"] {--section-tone: var(--border-strong);}
+.context-legend {display: grid; gap: 5px; margin: 0;}
+.context-legend dt {display: inline-flex; align-items: center; gap: 6px;}
+.context-legend i {display: inline-block; width: 7px; height: 7px; border-radius: 2px;}
+.context-legend dd {margin: 0; font-variant-numeric: tabular-nums;}
+.context-legend dd small {display: inline-block; min-width: 42px; text-align: right;}
+.context-content .secondary-button {min-height: 26px; padding: 3px 7px;}
+.context-result {color: var(--muted);}
+@media (prefers-reduced-motion: reduce) {.context-ring-fill {transition: none;}}

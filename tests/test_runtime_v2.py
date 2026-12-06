@@ -9,12 +9,33 @@ import httpx
 from liancode.agent import Agent, ModelConnection
 from liancode.collaboration import Teams, Worktrees
 from liancode.memory import SessionContext, project_context
+from liancode.memory.context import context_measurement, supervised_context
 from liancode.orchestration import Planning
 from liancode.storage import Store
 from liancode.tools import Tools, WorkspaceReview, schema
 
 
 class RuntimeV2Test(unittest.IsolatedAsyncioTestCase):
+    def test_context_breakdown_counts_memory_summary_and_tool_data(self):
+        memory = "数据库使用 PostgreSQL"
+        rules = supervised_context("项目规则", "", memory, [], [])
+        messages = [
+            {"role": "system", "content": rules + "\n\n本任务以前的会话摘要\n此前已配置数据库"},
+            {"role": "user", "content": "检查数据库"},
+            {"role": "assistant", "content": "我来检查", "tool_calls": [{"id": "db", "function": {"name": "inspect"}}]},
+            {"role": "tool", "tool_call_id": "db", "content": "数据库运行正常"},
+        ]
+        report = context_measurement(messages, [{"name": "inspect"}], rules, memory, 1000, 75)
+        parts = report["breakdown"]
+        self.assertEqual(report["compact_percent"], 75)
+        self.assertTrue(all(row["tokens"] > 0 for row in parts.values()))
+        self.assertEqual(report["input_tokens"], 1000 - parts["remaining"]["tokens"])
+        self.assertAlmostEqual(sum(row["percent"] for row in parts.values()), 100)
+        self.assertGreater(parts["tool_outputs"]["tokens"], parts["memory"]["tokens"])
+        overflow = context_measurement(messages, [], rules, memory, 20, 75)["breakdown"]
+        self.assertEqual(overflow["remaining"], {"tokens": 0, "percent": 0})
+        self.assertAlmostEqual(sum(row["percent"] for row in overflow.values()), 100)
+
     async def test_compaction_checkpoints_fixed_state_before_a_failed_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Path(directory).resolve()
@@ -114,6 +135,30 @@ class RuntimeV2Test(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, "已完成")
             self.assertFalse(seen)
             self.assertIsNone(store.harness_checkpoint(task))
+            self.assertEqual(store.events(task, "compact_result")[-1]["data"]["outcome"], "empty")
+            report = store.events(task, "context_window")[-1]["data"]
+            self.assertEqual(report["purpose"], "compaction")
+            self.assertEqual(report["compact_percent"], 80)
+            self.assertEqual(sum(row["tokens"] for row in report["breakdown"].values()), config.context_tokens)
+
+    async def test_manual_compaction_reports_failure_and_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory).resolve()
+            store = Store(project / "db")
+            task = store.new_task(str(project), "手动压缩")
+            store.add_messages(task, [{"role": "user", "content": "保留需求"}, {"role": "assistant", "content": "已有决定"}])
+            config = ModelConnection("a", "https://test.invalid/v1", "model")
+            responses = iter([httpx.Response(401), httpx.Response(200, text=
+                'data: {"choices":[{"delta":{"content":"已整理历史"}}]}\n\ndata: [DONE]\n\n')])
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: next(responses))) as client:
+                await Agent(store, client).run(task, project, config, "", "/compact", lambda *_: None)
+                self.assertIsNone(store.checkpoint(task))
+                self.assertIn("失败", store.messages(task)[-1]["content"])
+                await Agent(store, client).run(task, project, config, "", "/compact", lambda *_: None)
+                self.assertIsNotNone(store.checkpoint(task))
+            self.assertEqual([row["data"]["outcome"] for row in store.events(task, "compact_result")],
+                             ["failed", "saved"])
+            self.assertGreater(store.events(task, "compact_result")[-1]["data"]["saved_tokens"], 0)
 
     async def test_supervised_context_stays_ordered_and_refreshes_after_tools(self):
         with tempfile.TemporaryDirectory() as directory:

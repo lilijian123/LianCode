@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod window_drag;
+mod desktop_notifications;
+use desktop_notifications::Notices;
 use window_drag::{begin_window_drag, snap_button_owner, window_drag_threshold};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -410,8 +412,8 @@ impl Sidecar {
             | "rollback_preview" | "rollback_apply" | "context_search" | "branch"
             | "queue" | "steer" | "queue_next" | "read_project_file" => {}
             "search_get" | "search_save" | "search_test" | "budget_get" | "budget_save"
-            | "settings_get" | "settings_save" | "runtime_info" | "open_storage" | "snapshot_cleanup" => {}
-            "project_files" | "project_file" | "project_file_open" => {}
+            | "settings_get" | "settings_save" | "runtime_info" | "open_storage" | "snapshot_cleanup" | "doctor" => {}
+            "project_files" | "project_file" | "project_file_open" | "background_work_stop" => {}
             "add_project" => {
                 let picked = self.picked_projects.lock().expect("project picker lock poisoned");
                 if !picked
@@ -426,7 +428,7 @@ impl Sidecar {
 
         let began = Instant::now();
         let slow = matches!(operation, "test_model" | "test_mcp" | "provider_test" | "provider_discover"
-            | "rollback_preview" | "rollback_apply" | "search_test" | "project_files" | "project_file");
+            | "rollback_preview" | "rollback_apply" | "search_test" | "project_files" | "project_file" | "doctor");
         let overall = began + STARTUP_TIMEOUT + if slow {Duration::from_secs(120)} else {IO_TIMEOUT};
         let mut error = failure("service_not_ready", "本地服务尚未就绪", true);
         for attempt in 0..3 {
@@ -484,6 +486,7 @@ type DesktopState = Result<Sidecar, String>;
 #[tauri::command]
 async fn desktop_session_stream(window: tauri::WebviewWindow, task: Option<u64>, last_seq: u64,
                                 stream_id: String, channel: tauri::ipc::Channel<Value>) -> Result<(), String> {
+    window.state::<Notices>().viewing(window.label(), task);
     let key = (window.label().to_owned(), stream_id);
     window.state::<DesktopState>().inner().as_ref().map_err(Clone::clone)?
         .streams.lock().unwrap().insert(key.clone(), None);
@@ -504,10 +507,29 @@ fn desktop_stop_stream(window: tauri::WebviewWindow, stream_id: String) {
 async fn desktop_request(window: tauri::WebviewWindow, request: Value) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = window.state::<DesktopState>();
-        state.inner().as_ref().map_err(Clone::clone)?.request(window.label(), request)
+        let submitted = (request["op"] == "submit").then(|| request["task"].as_u64()).flatten();
+        let notifications_disabled = request["op"] == "settings_save"
+            && request["key"] == "desktop_notifications" && request["value"] == false;
+        let response = state.inner().as_ref().map_err(Clone::clone)?.request(window.label(), request)?;
+        if response["ok"] == true && response["duplicate"] != true {
+            if let Some(task) = submitted {
+                window.state::<Notices>().submitted(window.label(), task);
+            }
+            if notifications_disabled {
+                for workbench in window.app_handle().webview_windows().into_values() {
+                    let _ = workbench.request_user_attention(None);
+                }
+            }
+        }
+        Ok(response)
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn take_notification_target(window: tauri::WebviewWindow) -> Option<u64> {
+    window.state::<Notices>().take_target(window.label())
 }
 
 #[tauri::command]
@@ -614,14 +636,42 @@ async fn open_workbench_window(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn main() {
-    let builder = tauri::Builder::default();
+    use tauri_plugin_deep_link::DeepLinkExt;
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+        .plugin(tauri_plugin_deep_link::init())
+        .plugin(tauri_plugin_notification::init());
     #[cfg(windows)]
     let builder = builder.plugin(tauri_plugin_frame::FramePluginBuilder::new()
         .auto_titlebar(true).titlebar_height(36).button_width(46).snap_overlay(true).build());
     builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            app.manage(Notices::new());
             app.manage(Sidecar::start(app));
+            let handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                for url in event.urls() {
+                    desktop_notifications::activate(&handle, url.as_str());
+                }
+            });
+            #[cfg(not(windows))]
+            {
+                use tauri_plugin_notification::NotificationExt;
+                let handle = app.handle().clone();
+                app.notification().on_action(move |action| {
+                    if let Some(target) = action.notification()
+                        .and_then(|notice| notice.extra().get("target")).and_then(Value::as_str) {
+                        desktop_notifications::activate(&handle, target);
+                    }
+                })?;
+            }
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    desktop_notifications::activate(app.handle(), url.as_str());
+                }
+            }
+            desktop_notifications::watch(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -634,12 +684,17 @@ fn main() {
             snap_button_owner,
             desktop_session_stream,
             desktop_stop_stream,
+            take_notification_target,
             pick_project,
             save_diagnostics,
             open_workbench_window
         ])
         .on_window_event(|window, event| {
+            if matches!(event, WindowEvent::Focused(true)) {
+                let _ = window.request_user_attention(None);
+            }
             if matches!(event, WindowEvent::Destroyed) {
+                window.state::<Notices>().destroyed(window.label());
                 if let Ok(sidecar) = window.state::<DesktopState>().inner().as_ref() {
                     sidecar.streams.lock().unwrap().retain(|(label, _), socket| {
                         if label != window.label() {
@@ -662,6 +717,7 @@ fn main() {
         .expect("failed to initialize LianCode")
         .run(|app, event| {
             if matches!(event, RunEvent::Exit) {
+                app.state::<Notices>().shutdown();
                 if let Ok(sidecar) = app.state::<DesktopState>().inner().as_ref() {
                     sidecar.shutdown();
                 }

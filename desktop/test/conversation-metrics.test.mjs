@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {conversationMetrics, conversationModel, sessionSpend, spendingAlerts} from '../src/conversation-metrics.ts';
+import {compactOutcome, contextTone, conversationMetrics, conversationModel, sessionSpend, spendingAlerts} from '../src/conversation-metrics.ts';
 import {buildConversation} from '../src/session.ts';
 
 const models = [{name: 'a', model: 'model-a', context_tokens: 1000}, {name: 'b', model: 'model-b', context_tokens: 2000}];
@@ -13,6 +13,7 @@ test('accumulates cost by currency, marks missing pricing, and fires the configu
     {kind: 'usage', data: {prompt_tokens: 10}},
     {kind: 'context_window', data: {estimated: true}},
     {kind: 'context_window', data: {estimated: false}},
+    {kind: 'context_window', data: {estimated: true, purpose: 'compaction'}},
   ];
   const spend = sessionSpend(usage);
   assert.equal(spend.label, '0.3 USD / 3.5 CNY（部分）');
@@ -30,11 +31,25 @@ const events = [
 test('cache and occupancy use only the selected model’s latest run and distinguish zero from an unreported value', () => {
   assert.equal(conversationMetrics(events, models[0]).cache, null);
   assert.deepEqual(conversationMetrics(events, models[1]), {
-    input: 200, limit: 2000, cached: 0, fill: 10, cache: 0, estimated: false
+    input: 200, limit: 2000, cached: 0, fill: 10, cache: 0, estimated: false, breakdown: undefined, compactPercent: undefined
   });
   const pending = [...events, {seq: 5, run: 2, kind: 'context_window', data: {input_tokens: 350, limit: 2000, estimated: true}}];
   assert.equal(conversationMetrics(pending, models[1]).cache, null);
   assert.equal(conversationMetrics(pending, models[1]).estimated, true);
+});
+
+test('switches ring colors at 65% and above 85%', () => {
+  assert.deepEqual([null, 64.9, 65, 85, 85.1].map(contextTone), ['neutral', 'normal', 'warning', 'warning', 'critical']);
+});
+
+test('reports the result only after the matching compression request finishes', () => {
+  const submitted = {seq: 10, kind: 'transport_submitted', data: {request_id: 'compact'}};
+  const result = {seq: 11, kind: 'compact_result', data: {outcome: 'saved', saved_tokens: 3210}};
+  const finished = {seq: 12, kind: 'transport_finished', data: {request_id: 'compact', status: '已完成'}};
+  assert.equal(compactOutcome([submitted, result], 'compact'), null);
+  assert.deepEqual(compactOutcome([submitted, result, finished], 'compact'), {outcome: 'saved', savedTokens: 3210});
+  assert.deepEqual(compactOutcome([submitted, finished], 'compact'), {outcome: 'failed', savedTokens: 0});
+  assert.equal(compactOutcome([submitted, result, finished], 'other'), null);
 });
 
 test('a remembered connection is scoped to its conversation with fallback for removed connections', () => {

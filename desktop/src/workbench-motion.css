@@ -1,0 +1,119 @@
+.conversation-viewport {position: relative; display: flex; flex: 1; min-height: 0;}
+.conversation-viewport .conversation {overflow-anchor: none;}
+.conversation-viewport .conversation:focus-visible {outline: none;}
+.conversation-viewport:has(> .conversation:focus-visible)::before {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  top: 3px;
+  left: calc(50% - 12px);
+  width: 24px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--border-focus);
+  pointer-events: none;
+}
+.conversation-jump {
+  position: absolute;
+  right: 22px;
+  bottom: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-popover);
+  color: var(--muted);
+  box-shadow: var(--shadow);
+  font-size: 12px;
+  animation: workbench-slide 160ms ease-out both;
+}
+.conversation-jump:hover {background: var(--bg-hover); color: var(--text);}
+.conversation-jump i {width: 5px; height: 5px; border-radius: 50%; background: var(--accent); animation: breathe 1.8s ease-in-out infinite alternate;}
+@keyframes workbench-slide {from {opacity: 0; transform: translateY(5px);}}
+
+.tool-status-glyph {display: inline-flex; animation: workbench-slide 140ms ease-out both;}
+.tool-status-glyph[data-status="running"] svg {animation: tool-spin 1.1s linear infinite;}
+@keyframes tool-spin {to {transform: rotate(360deg);}}
+.tool-pill[data-tool-state="running"] > summary {
+  background: linear-gradient(100deg, transparent 33%, color-mix(in srgb, var(--accent) 8%, transparent) 49%, transparent 65%);
+  background-size: 240% 100%;
+  animation: tool-shimmer 2.3s ease-in-out infinite;
+}
+@keyframes tool-shimmer {from {background-position: 100% 0;} to {background-position: 0 0;}}
+.activity-chevron {transition: transform 160ms ease;}
+
+@supports selector(details::details-content) and (interpolate-size: allow-keywords) {
+  :is(.chat-thinking, .tool-call, .tool-pill, .tool-call-group)::details-content {
+    interpolate-size: allow-keywords;
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition: block-size 180ms ease, opacity 160ms ease, content-visibility 180ms allow-discrete;
+  }
+  :is(.chat-thinking, .tool-call, .tool-pill, .tool-call-group)[open]::details-content {block-size: auto; opacity: 1;}
+}
+
+.live-tool-reveal {display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 180ms ease, opacity 160ms ease;}
+.live-tool-reveal[data-open="true"] {grid-template-rows: 1fr; opacity: 1;}
+.live-tool-clip {min-height: 0; overflow: hidden;}
+.live-tool-reveal .live-tool-panel {max-height: 34vh;}
+
+.send-button {position: relative; transition: border-radius 160ms ease, background-color 160ms ease;}
+.send-button[data-running="true"] {border-radius: 6px;}
+.send-button > svg {position: absolute; transition: transform 160ms ease, opacity 150ms ease;}
+.send-button > .send-stop, .send-button[data-running="true"] > .send-arrow {opacity: 0; transform: scale(.62);}
+.send-button[data-running="true"] > .send-stop {opacity: 1; transform: scale(1);}
+.send-button[data-running="true"]::after {
+  position: absolute;
+  inset: -3px;
+  border: 1px solid var(--accent);
+  border-radius: inherit;
+  pointer-events: none;
+  content: "";
+  animation: breathe 1.6s ease-in-out infinite alternate;
+}
+
+.workbench-toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 38px;
+  z-index: 40;
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+  max-width: calc(100vw - 32px);
+  pointer-events: none;
+}
+.workbench-toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 6px 5px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-popover);
+  color: var(--text);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  pointer-events: auto;
+  animation: workbench-toast-life linear both;
+}
+.workbench-toast > span {display: flex; align-items: center; gap: 6px;}
+.workbench-toast > span > svg {color: var(--success);}
+.workbench-toast .icon-button {width: 22px; height: 22px;}
+@keyframes workbench-toast-life {
+  0%, 100% {opacity: 0; transform: translateY(6px);}
+  4%, 96% {opacity: 1; transform: none;}
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(.conversation-jump, .conversation-jump i, .tool-status-glyph, .tool-status-glyph svg,
+    .tool-pill[data-tool-state="running"] > summary, .workbench-toast),
+  .send-button[data-running="true"]::after {
+    animation: none;
+  }
+  :is(.live-tool-reveal, .activity-chevron, .send-button, .send-button > svg) {transition: none;}
+  :is(.chat-thinking, .tool-call, .tool-pill, .tool-call-group)::details-content {transition: none;}
+}

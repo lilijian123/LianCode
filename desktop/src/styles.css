@@ -184,6 +184,31 @@ p, h1, h2 {margin: 0;}
 }
 .welcome h1 {font-size: clamp(24px, 3vw, 31px); line-height: 1.35; letter-spacing: -.04em; font-weight: 650;}
 .welcome p {color: var(--muted); font-size: 14px; line-height: 1.75; margin: 11px 0 21px;}
+.conversation-welcome {width: min(100%, 620px); max-width: none; min-width: 0; margin: 0;}
+.conversation-welcome-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 8px;
+  margin-bottom: 12px;
+  border-radius: 13px;
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+.conversation-welcome h1 {margin: 0; overflow-wrap: anywhere;}
+.conversation-welcome h1 strong {color: var(--text); font-weight: 750;}
+.conversation-welcome p {margin: 6px 0 14px; font-size: 12px;}
+.welcome-project-path {overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}
+.starter-prompts {display: flex; flex-wrap: wrap; justify-content: center; gap: 6px;}
+.starter-prompts button {
+  padding: 5px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  font-size: 12px;
+}
+.starter-prompts button:hover {background: var(--bg-hover);}
 .onboarding {width: min(100%, 470px); max-width: none; margin: 0;}
 .onboarding h1 {margin: 0 0 18px;}
 .onboarding ol {display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 20px; list-style: none; margin: 0 0 18px; padding: 0; color: var(--muted);}
@@ -287,6 +312,7 @@ p, h1, h2 {margin: 0;}
 .tool pre {max-height: 240px; margin: 0 8px 8px; white-space: pre-wrap; overflow-wrap: anywhere;}
 
 .compose-area {flex: none; padding: 3px 0 0;}
+.compose-stack {container: composer / inline-size;}
 .composer {
   border: 1px solid var(--border-strong);
   background: var(--bg-raised);
@@ -362,6 +388,22 @@ p, h1, h2 {margin: 0;}
 .usage-badges span {display: inline-flex; align-items: center; gap: 3px; padding: 1px 4px; border-radius: 4px;
   background: var(--bg-surface); color: var(--muted); font-variant-numeric: tabular-nums;}
 .compact-status .icon-button {width: 24px; height: 24px;}
+.workspace-location {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: min(55%, 24rem);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.workspace-location > svg, .workspace-location-sources {flex: none;}
+.workspace-location-path {min-width: 0; overflow: hidden; text-overflow: ellipsis;}
+.workspace-location-sources {padding: 1px 4px; border-radius: 4px; background: var(--bg-surface);}
+@container composer (max-width: 460px) {
+  .compose-status {flex-wrap: wrap; row-gap: 0;}
+  .workspace-location {flex: 0 0 100%; max-width: 100%; padding: 2px 0;}
+}
 .assistant-label small {min-width: 0; max-width: 50%; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;}
 .context-usage {margin-bottom: 16px;}
 .transcript-toggle {display: inline-flex; align-items: center; gap: 4px; border-radius: 5px; padding: 3px 5px;}

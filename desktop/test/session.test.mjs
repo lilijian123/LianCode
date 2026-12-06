@@ -104,6 +104,12 @@ test('command hints include enabled extensions and filter by typed command', () 
   assert.ok(commandHints(extensions, '').some(item => item.input === '/agent qa\n' && item.description === '检查'));
 });
 
+test('offline command hints include all three built-ins without extensions', () => {
+  assert.deepEqual(commandHints({}, '/do').map(item => item.input), ['/doctor']);
+  assert.deepEqual(commandHints({}, '/cl').map(item => item.input), ['/clear']);
+  assert.deepEqual(commandHints({}, '/co').map(item => item.input), ['/compact']);
+});
+
 test('replays streaming text and tools without duplicating saved assistant messages', () => {
   const messages = [
     {role: 'user', content: '第一个问题'},

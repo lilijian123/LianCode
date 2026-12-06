@@ -31,6 +31,7 @@
       "devCsp": "default-src 'self'; connect-src ipc: http://ipc.localhost ws://127.0.0.1:1420; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'"
     }
   },
+  "plugins": {"deep-link": {"desktop": {"schemes": ["liancode"]}}},
   "bundle": {
     "active": false,
     "icon": ["icons/icon.ico", "icons/icon.png"]

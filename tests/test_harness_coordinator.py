@@ -10,6 +10,7 @@ import httpx
 
 from liancode.agent import Agent, ModelConnection
 from liancode.collaboration import Teams, Worktrees
+from liancode.collaboration.active import ActiveWork
 from liancode.orchestration import Planning
 from liancode.storage import Store
 
@@ -56,6 +57,52 @@ class HarnessCoordinatorTest(unittest.IsolatedAsyncioTestCase):
                 lambda kind, data: self.events.append((kind, data)), coordinator=True,
                 approve=options.pop("approve", self.approve), **options,
             )
+
+    async def test_stopping_one_worktree_keeps_changes_and_other_worker_running(self):
+        jobs = ActiveWork(self.store)
+        for name in ("alpha", "beta"):
+            self.plan.create(name)
+            self.team.spawn(name, "Developer", require_plan=False)
+        waiting = {name: asyncio.Event() for name in ("alpha", "beta")}
+        release = asyncio.Event()
+
+        async def respond(request):
+            messages = json.loads(request.content)["messages"]
+            identity = messages[0]["content"]
+            if not identity.startswith("队友 "):
+                return stream_reply({"content": "主对话仍在运行"})
+            name = identity.removeprefix("队友 ").partition("。")[0]
+            # The first request writes in the worker's own tree, then the worker waits.
+            if not any(row["role"] == "tool" for row in messages):
+                return calls(("write_file", {"path": "worker.txt", "text": name}))
+            if "team_finish" not in str(messages[-2:]):
+                waiting[name].set()
+                await release.wait()
+                return calls(("team_finish", {"success": True, "detail": "已核对结果"}))
+            return stream_reply({"content": "完成"})
+
+        run = asyncio.create_task(self.run_agent(respond, active_work=jobs))
+        try:
+            async with asyncio.timeout(15):
+                await asyncio.gather(*(flag.wait() for flag in waiting.values()))
+                active = {row["label"]: row for row in jobs.snapshot(self.session)}
+                self.assertEqual({row["kind"] for row in active.values()}, {"worktree"})
+                self.assertTrue(jobs.stop(self.session, active["alpha"]["id"]))
+                while any(row["label"] == "alpha" for row in jobs.snapshot(self.session)):
+                    await asyncio.sleep(.01)
+                self.assertEqual([row["label"] for row in jobs.snapshot(self.session)], ["beta"])
+                self.assertFalse(run.done())
+                release.set()
+                self.assertEqual(await run, "已完成")
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        results = {member["name"]: member["history"][-1] for member in self.team.list()}
+        self.assertEqual(results["alpha"]["status"], "blocked")
+        self.assertEqual(results["beta"]["status"], "review")
+        for name, outcome in results.items():
+            self.assertEqual((self.worktrees.path_for(outcome["task"]) / "worker.txt").read_text(), name)
 
     async def test_resume_and_run_two_ready_workers_independently_until_review(self):
         first = self.plan.create("one", acceptance_criteria=["独立修改"])["id"]

@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState } from 'react';
-import { Activity, BookOpen, Check, ChevronDown, CircleAlert, Dot, FileCheck2, FileMinus2, FilePenLine, FilePlus2,
-  FileQuestionMark, FileSearch, GitCompareArrows, Play, ShieldCheck, Terminal, Wrench, X } from 'lucide-react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Activity, BookOpen, Check, ChevronDown, CircleAlert, FileCheck2, FileMinus2, FilePenLine, FilePlus2,
+  FileQuestionMark, FileSearch, GitCompareArrows, LoaderCircle, Play, ShieldCheck, Terminal, Wrench, X } from 'lucide-react';
 import { activityEntries, groupedToolCalls, latestToolEvents, parseCheck, parseReview, toolSummary } from './activity-data';
 import type { FileChange, ToolCall } from './activity-data';
 import type { SessionEvent } from './session';
@@ -23,28 +23,32 @@ const toolDisplay = {
   diff_preview: {icon: GitCompareArrows, label: '差异'},
 } satisfies Record<string, {icon: typeof Terminal; label: string}>;
 
+function ToolStatusIcon({status}: {status: string}) {
+  const Icon = status === 'completed' ? Check : status === 'running' ? LoaderCircle : X;
+  return <span className="tool-status-glyph" key={status} data-status={status} aria-hidden="true"><Icon size={13}/></span>;
+}
+
 export function ToolCallCard({tool, compact = false}: {tool: ToolCall; compact?: boolean}) {
-  const [open, setOpen] = useState(false);
+  const [visited, setVisited] = useState(false);
   const {name, source, status, duration} = tool;
   const output = tool.output || tool.stream;
   const {icon: Icon, label} = toolDisplay[name as keyof typeof toolDisplay] ?? {icon: Wrench, label: name};
-  const Status = status === 'completed' ? Check : status === 'running' ? Dot : X;
   const summary = toolSummary(tool);
   const parameters = tool.arguments ?? (parseCheck(output)?.command ? {command: parseCheck(output)?.command} : undefined);
-  return <details className={`activity-card tool-call ${compact ? 'tool-pill' : ''}`}
-    onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details className={`activity-card tool-call ${compact ? 'tool-pill' : ''}`} data-tool-state={status}
+    onToggle={event => {if (event.currentTarget.open) setVisited(true);}}>
     <summary className="activity-card-row" title={[name, source, summary, toolStatus(status)].filter(Boolean).join(' · ')}>
       {!compact && <span className="activity-glyph" aria-hidden="true"><Icon size={15}/></span>}
-      {compact && <span className="activity-status" data-status={status} aria-label={toolStatus(status)}><Status size={13}/></span>}
+      {compact && <span className="activity-status" data-status={status} aria-label={toolStatus(status)}><ToolStatusIcon status={status}/></span>}
       <span className="activity-name" title={summary || label}>{label}{summary && <code> · {summary}</code>}</span>
-      {!compact && <span className="activity-status" data-status={status}><Status size={13} aria-hidden="true"/>{toolStatus(status)}</span>}
+      {!compact && <span className="activity-status" data-status={status}><ToolStatusIcon status={status}/>{toolStatus(status)}</span>}
       {duration !== undefined && <span className="activity-time">{elapsed(duration)}</span>}
       <ChevronDown className="activity-chevron" size={14} aria-hidden="true"/>
     </summary>
-    {open && parameters && Object.keys(parameters).length > 0 && <pre className="activity-raw activity-arguments" tabIndex={0}
+    {visited && parameters && Object.keys(parameters).length > 0 && <pre className="activity-raw activity-arguments" tabIndex={0}
       aria-label="工具参数">{JSON.stringify(parameters, null, 2)}</pre>}
-    {open && output && <pre className="activity-raw" tabIndex={0} aria-label="工具输出">{output}</pre>}
-    {open && !output && !parameters && <p className="muted activity-empty">暂无输出</p>}
+    {visited && output && <pre className="activity-raw" tabIndex={0} aria-label="工具输出">{output}</pre>}
+    {visited && !output && !parameters && <p className="muted activity-empty">暂无输出</p>}
   </details>;
 }
 
@@ -61,12 +65,11 @@ export function TurnTools({tools}: {tools: (ToolCall & {id: string | number})[]}
       if (group.length === 1) return <ToolCallCard key={first.id} tool={first} compact/>;
       const status = group.some(tool => tool.status === 'running') ? 'running'
         : group.find(tool => tool.status !== 'completed')?.status ?? 'completed';
-      const Icon = status === 'completed' ? Check : status === 'running' ? Dot : X;
       const target = toolSummary(first);
       const duration = group.reduce((sum, tool) => sum + (tool.duration ?? 0), 0);
-      return <details className="activity-card tool-pill" key={first.id}>
+      return <details className="activity-card tool-pill" key={first.id} data-tool-state={status}>
         <summary className="activity-card-row" title={target || first.name}>
-          <span className="activity-status" aria-label={toolStatus(status)} data-status={status}><Icon size={13}/></span>
+          <span className="activity-status" aria-label={toolStatus(status)} data-status={status}><ToolStatusIcon status={status}/></span>
           <span className="activity-name">{toolDisplay[first.name as keyof typeof toolDisplay]?.label ?? first.name} ×{group.length}
             {target && <code> · {target}</code>}</span>
           {group.every(tool => tool.duration !== undefined) && <span className="activity-time">{elapsed(duration)}</span>}
@@ -115,6 +118,31 @@ export function ToolTranscript({events, live = false}: {events: SessionEvent[]; 
       </details>;
     })}
   </div> : <p className="muted activity-empty">暂无工具调用。</p>;
+}
+
+export function LiveToolPanel({open, events, close, openActivity}: {
+  open: boolean; events: SessionEvent[]; close: () => void; openActivity: () => void;
+}) {
+  const [retained, setRetained] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setRetained(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRetained(false), 180);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+  return <div id="live-tool-panel" className="live-tool-reveal" data-open={open} inert={!open}>
+    <div className="live-tool-clip">
+      {(open || retained) && <section className="live-tool-panel" aria-label="实时工具详情">
+        <header><strong><Terminal size={15}/> 实时工具详情</strong>
+          <button className="secondary-button" onClick={openActivity}>查看全部工具调用</button>
+          <button className="icon-button" aria-label="关闭工具详情" onClick={close}><X size={15}/></button>
+        </header>
+        <ToolTranscript events={events} live/>
+      </section>}
+    </div>
+  </div>;
 }
 
 const fileLabels = {

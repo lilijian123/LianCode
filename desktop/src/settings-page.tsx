@@ -20,7 +20,7 @@ const sections = {
 
 export type SettingsSection = keyof typeof sections;
 export const defaultSettings = {
-  density: 'standard', code_size: 12, window_permission: 'ask', auto_title: true,
+  density: 'standard', code_size: 12, window_permission: 'ask', auto_title: true, desktop_notifications: true,
   diff_baseline: true, snapshots: true, snapshot_days: 0, compact_percent: 80,
   project_rules: true, project_memory: true, skills_auto: true, mcp_enabled: true,
   agents_enabled: true, cron_enabled: true,
@@ -122,6 +122,7 @@ export function SettingsPage({section, navigate, close, values, save, saved, onS
       row('默认权限', '应用于新打开的窗口', pick('window_permission', '默认权限', [
         {value: 'ask', label: '请求批准'}, {value: 'assist', label: '帮我批准'}, {value: 'full', label: '完全访问权限'}])),
       row('自动标题', '使用首条消息生成对话标题', toggle('auto_title', '自动标题')),
+      row('后台任务与审批桌面通知', '窗口失焦时提醒', toggle('desktop_notifications', '后台任务与审批桌面通知')),
       row('快捷键', '查看工作台操作', <details><summary>查看</summary><ul>{shortcut.map(([label, key]) =>
         <li key={key}>{label} <kbd>{key}</kbd></li>)}</ul></details>, shortcut.flat().join(' ')),
     ],

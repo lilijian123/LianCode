@@ -223,6 +223,9 @@ class Store:
         return [(row["id"], json.loads(row["body"])) for row in self._query(
             "SELECT id,body FROM messages WHERE task=? AND id>? ORDER BY id", (task, after))]
 
+    def last_message_id(self, task):
+        return self._query("SELECT COALESCE(MAX(id),0) FROM messages WHERE task=?", (task,))[0][0]
+
     def checkpoint(self, task):
         rows = self._query("SELECT through_id,summary FROM checkpoints WHERE task=? ORDER BY through_id DESC LIMIT 1",
                            (task,))
@@ -345,6 +348,17 @@ class Store:
 
     def event_cursor(self, task):
         return self._query("SELECT COALESCE(MAX(id),0) FROM events WHERE task=?", (task,))[0][0]
+
+    def desktop_notice_cursor(self):
+        return self._query("SELECT COALESCE(MAX(id),0) FROM events")[0][0]
+
+    def desktop_notice_events(self, after, through):
+        return [(row["id"], row["task"], row["kind"], json.loads(row["body"])) for row in self._query("""
+            SELECT id,task,kind,body FROM events WHERE id>? AND id<=?
+              AND (kind IN ('desktop_notification','transport_approval_requested','schedule_finished','sidecar_work_interrupted')
+                   OR (kind='transport_finished' AND json_extract(body,'$.status')='已中断'))
+            ORDER BY id
+        """, (after, through))]
 
     def register_submission(self, task, request_id, prompt_hash, *, active):
         with closing(self.connect()) as db, db:

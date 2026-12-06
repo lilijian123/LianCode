@@ -8,6 +8,7 @@ from dataclasses import asdict, fields
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 from zipfile import BadZipFile
 
 import httpx
@@ -17,8 +18,12 @@ from ..tools.permissions import PermissionMode
 from ..tools.checkpoint import rollback
 from .project_files import FILE_OPERATIONS, project_file_request
 from ..memory.attachments import context_choices, validate_attachments
+from ..collaboration.active import ActiveWork
+from ..preferences import workbench_settings
 from .model import KEYRING_SERVICE, MODEL_CAPABILITIES, ModelConnection, test_connection
 from .desktop_cron import poll_schedules
+from .desktop_doctor import inspect_environment
+from .desktop_notifications import approval_summary, completion_title, safe_text
 from .desktop_extensions import EXTENSION_OPERATIONS, respond_extensions
 from .desktop_tools import DESKTOP_TOOLS_OPS, desktop_tools_operation, direct_tool
 from .desktop_workspace import FREE_PROJECT, WORKSPACE_OPERATIONS, DesktopWorkspace
@@ -63,19 +68,81 @@ def _model_config(raw):
 
 
 class DesktopSessionServer(LocalSessionServer):
-    def __init__(self, store, token, dispatch, client):
+    def __init__(self, store, token, dispatch, client, notice_floor=None):
         super().__init__(store, token, dispatch)
         self._client = client
         self.providers = Providers()
         self.workspace = DesktopWorkspace(store, self._runs)
+        self.active_work = ActiveWork(store)
+        self.notice_floor = store.desktop_notice_cursor() if notice_floor is None else notice_floor
+        self.notice_changed = asyncio.Event()
         self.on_branch = self.workspace.register_branch
         self._connections = set()
         self._rollback_project = None
 
     async def poll_schedules(self, agent):
         await poll_schedules(self.store, self._runs, agent, providers=self.providers, workspace=self.workspace,
+                             active_work=self.active_work,
                              blocked=lambda: self._rollback_project is not None,
                              steering=self.steering, finish_inputs=self._finish_inputs)
+
+    def _finished_notice(self, task, status, elapsed):
+        if title := completion_title(status, elapsed):
+            self.store.event(task, None, "desktop_notification", {"title": title})
+
+    def _notify(self, task):
+        super()._notify(task)
+        self.notice_changed.set()
+
+    async def _subscribe(self, request, reader, writer):
+        if request.get("notifications") is not True:
+            return await super()._subscribe(request, reader, writer)
+        after = request.get("last_seq")
+        if after is None:
+            after = self.notice_floor
+        if type(after) is not int or not 0 <= after < 2**53:
+            writer.write(b'{"ok":false,"error":"invalid_request"}\n')
+            await writer.drain()
+            return
+        while not reader.at_eof():
+            self.notice_changed.clear()
+            cursor = self.store.desktop_notice_cursor()
+            records = self.store.desktop_notice_events(after, cursor) if cursor > after else []
+            notices = self._notification_payloads(records) if records and workbench_settings(self.store)["desktop_notifications"] else []
+            writer.write(json.dumps({"ok": True, "cursor": cursor, "notices": notices}).encode() + b"\n")
+            await writer.drain()
+            after = cursor
+            try:
+                await asyncio.wait_for(self.notice_changed.wait(), 4)
+                await asyncio.sleep(.15)
+            except TimeoutError:
+                pass
+
+    def _notification_payloads(self, records):
+        notices = []
+        interrupted = set()
+        for sequence, task, kind, data in records:
+            if kind == "transport_approval_requested":
+                pending = self._approvals.get(task)
+                if not pending or pending[1].done() or data["approval_id"] != pending[0]["approval_id"]:
+                    continue
+                title, body = "LianCode 需要你的批准", approval_summary(data)
+            else:
+                if kind == "schedule_finished":
+                    title = completion_title(data.get("status"), data.get("elapsed", 0))
+                elif kind == "desktop_notification":
+                    title = data["title"]
+                else:
+                    if task in interrupted:
+                        continue
+                    interrupted.add(task)
+                    title = "任务执行中断"
+                if not title or not (details := self.store.task_details(task)):
+                    continue
+                body = safe_text(details["title"])
+            if not self.workspace.archived(task):
+                notices.append({"seq": sequence, "task": task, "title": title, "body": body})
+        return notices
 
     def _submission_busy(self, task, details):
         project = Path(details["project"]).resolve()
@@ -166,6 +233,27 @@ class DesktopSessionServer(LocalSessionServer):
         task = request.get("task")
         if type(task) is int and self.workspace.archived(task):
             return {"ok": False, "error": "task_not_found"}
+        if operation == "doctor":
+            if task is not None and (type(task) is not int or not (details := self.store.task_details(task))):
+                return {"ok": False, "error": "task_not_found"}
+            project = details["project"] if task is not None else self.store.settings("ui").get("current_project")
+            after = self.store.last_message_id(task) if task is not None else 0
+            checks = await inspect_environment(self.store, self.providers, self._client, project if project != FREE_PROJECT else None)
+            report = {"id": uuid4().hex, "after_message_id": after, "checks": checks}
+            persisted = task is not None and any(row["id"] == "sqlite" and row["status"] == "ok" for row in checks)
+            if persisted:
+                try:
+                    self.store.event(task, None, "doctor_report", report)
+                except sqlite3.Error:
+                    persisted = False
+            return {"ok": True, "report": report, "persisted": persisted}
+        if operation == "background_work_stop":
+            identifier = request.get("id")
+            if type(task) is not int or not isinstance(identifier, str):
+                return {"ok": False, "error": "invalid_request"}
+            if not self.active_work.stop(task, identifier):
+                return {"ok": False, "error": "background_work_inactive"}
+            return {"ok": True}
         if operation in PREFERENCE_OPERATIONS:
             if operation == "snapshot_cleanup" and (self._runs or self._rollback_project):
                 return {"ok": False, "error": "checkpoint_busy"}
@@ -180,6 +268,8 @@ class DesktopSessionServer(LocalSessionServer):
             if snapshot["ok"]:
                 snapshot["budget"] = budget_for(self.store, task)
                 snapshot["run_budget"] = run_budget(self.store)
+                snapshot["compact_percent"] = workbench_settings(self.store)["compact_percent"]
+                snapshot["background_work"] = self.active_work.snapshot(task)
             return snapshot
         if operation in ("rollback_preview", "rollback_apply"):
             return await self._rollback(operation, task, request.get("run"))

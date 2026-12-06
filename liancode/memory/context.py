@@ -11,6 +11,29 @@ def size(value):
     return (len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 2) // 3
 
 
+def context_measurement(messages, schemas, rules, memory, limit, compact_percent):
+    system = messages[0]
+    summary_tokens = size(system["content"]) - size(rules)
+    memory_tokens = size("\n\n检索到的项目记忆\n" + memory) - size("") if memory else 0
+    tokens = {"system_and_rules": size(system) + size(schemas) - summary_tokens - memory_tokens,
+              "memory": memory_tokens, "history": summary_tokens, "tool_outputs": 0}
+    for message in messages[1:]:
+        total = size(message)
+        if message["role"] == "tool":
+            tokens["tool_outputs"] += total
+        elif "tool_calls" in message:
+            history = size({key: value for key, value in message.items() if key != "tool_calls"})
+            tokens["history"] += history
+            tokens["tool_outputs"] += total - history
+        else:
+            tokens["history"] += total
+    used = sum(tokens.values())
+    tokens["remaining"] = max(0, limit - used)
+    return {"input_tokens": used, "limit": limit, "estimated": True, "compact_percent": compact_percent,
+            "breakdown": {key: {"tokens": value, "percent": value / max(used, limit) * 100}
+                          for key, value in tokens.items()}}
+
+
 def message_groups(records):
     groups = []
     for record in records:
@@ -84,6 +107,7 @@ class SessionContext:
         self.user_message = user_message
         self.cutoff, self.summary = store.checkpoint(task) or (0, "")
         self.compaction_unavailable = False
+        self.compaction_savings = 0
 
     async def prepare(self, rules, schemas, budget, summarize, event, force=False, *, save_checkpoint=None, compact_percent=80):
         records = self.store.message_records(self.task, self.cutoff)
@@ -131,7 +155,10 @@ class SessionContext:
                     event("compaction", {"status": "摘要生成失败", "detail": type(error).__name__})
                 else:
                     self.cutoff = included[-1]["id"]
-                    self.summary = summary[:min(5500, budget // 4)]
+                    summary = summary[:min(5500, budget // 4)]
+                    retired = sum(size(message) for key, message in records if key <= self.cutoff and key != self.user_id)
+                    self.compaction_savings = max(0, retired + size(self.summary) - size(summary))
+                    self.summary = summary
                     self.store.save_checkpoint(self.task, self.cutoff, self.summary)
                     event("compaction", {"status": "已保存会话摘要", "through": self.cutoff, "count": len(included)})
                     records = [(key, message) for key, message in records if key > self.cutoff]

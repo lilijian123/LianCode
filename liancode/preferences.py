@@ -1,7 +1,7 @@
 """Runtime defaults for the desktop settings page."""
 
 DEFAULTS = {
-    "density": "standard", "code_size": 12, "window_permission": "ask", "auto_title": True,
+    "density": "standard", "code_size": 12, "window_permission": "ask", "auto_title": True, "desktop_notifications": True,
     "diff_baseline": True, "snapshots": True, "snapshot_days": 0,
     "compact_percent": 80, "project_rules": True, "project_memory": True,
     "skills_auto": True, "mcp_enabled": True, "agents_enabled": True, "cron_enabled": True,

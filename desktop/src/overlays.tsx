@@ -189,7 +189,9 @@ export function InfoPopover({label, trigger, side, alignEnd, className = '', chi
   </span>;
 }
 
-export function ConfirmDialog({message, cancel, confirm}: {message: string; cancel: () => void; confirm: () => void}) {
+export function ConfirmDialog({message, cancel, confirm, title = '确认删除', action = '删除'}: {
+  message: string; cancel: () => void; confirm: () => void; title?: string; action?: string;
+}) {
   const panel = useRef<HTMLElement>(null);
   const actions = useRef({cancel, confirm});
   actions.current = {cancel, confirm};
@@ -219,11 +221,11 @@ export function ConfirmDialog({message, cancel, confirm}: {message: string; canc
     if (event.currentTarget === event.target) cancel();
   }}>
     <section className="modal confirm-modal" ref={panel} role="alertdialog" aria-modal="true" aria-labelledby={id}>
-      <header className="modal-header"><h2 id={id}>确认删除</h2></header>
+      <header className="modal-header"><h2 id={id}>{title}</h2></header>
       <p>{message}</p>
       <footer className="modal-actions">
         <button type="button" className="secondary-button" onClick={cancel}>取消</button>
-        <button type="button" className="secondary-button danger-action" onClick={confirm}>删除</button>
+        <button type="button" className={`secondary-button ${action === '删除' ? 'danger-action' : ''}`} onClick={confirm}>{action}</button>
       </footer>
     </section>
   </div>, document.body);

@@ -5,6 +5,7 @@ from functools import partial
 from pathlib import Path
 
 from ..collaboration import Collaboration
+from ..collaboration.active import WorkStopped, current_work, record_work_text
 from ..orchestration import GoalController, Planning, WorkflowRuntime, register_planning, register_workflow
 from ..tools import ApprovalDenied, BUILTINS, Tools, WorkspaceReview, schema
 from ..tools.permissions import ApprovalFeedback, PermissionDenied
@@ -16,15 +17,16 @@ HEARTBEAT_SECONDS = 30
 
 class Capabilities:
     def __init__(self, agent, task, project, config, secret, tools, event, approve, recover=True, *, coordinator=False,
-                 cooperating_writer=False):
+                 cooperating_writer=False, active_work=None):
         self.agent, self.project, self.config = agent, project, config
         self.secret, self.tools, self.event, self.approve = secret, tools, event, approve
         self.planning = Planning(agent.store, project, task)
         self.failed_teammates = set()
         self.coordinator = coordinator
         self.cooperating_writer = cooperating_writer
+        self.task, self.active_work = task, active_work
         self.goal = GoalController(agent.store, task, event)
-        self.collaboration = Collaboration(agent.store, str(task), project, self.planning)
+        self.collaboration = Collaboration(agent.store, str(task), project, self.planning, active_work)
         if recover:
             self.collaboration.jobs.recover()
             if not coordinator:
@@ -57,7 +59,7 @@ class Capabilities:
     def register(self):
         register_planning(self.tools, self.planning)
         register_workflow(self.tools, self.workflow)
-        self.collaboration.register(self.tools, self.approve, self.background_command, self.scheduled, self.teammate,
+        self.collaboration.register(self.tools, self.approve, self.background_command, self.scheduled, self.tracked_teammate,
                                     poll_team=self.run_ready_worker if self.coordinator else None)
         if self.coordinator:
             for name in ("task_claim", "task_complete", "task_release"):
@@ -90,7 +92,7 @@ class Capabilities:
             system += "只返回符合此 JSON Schema 的 JSON：" + json.dumps(schema_value, ensure_ascii=False)
         message, usage = await self.agent.request(self.config, self.secret, [
             {"role": "system", "content": system}, {"role": "user", "content": prompt},
-        ], [], self.event, lambda *_: None)
+        ], [], self.event, record_work_text)
         self.event("usage", dict(usage, purpose=label))
         return self.output(message["content"], schema_value)
 
@@ -129,13 +131,23 @@ class Capabilities:
     async def background_command(self, text, relative):
         path = Path(relative)
         await self.tools.before_change(None)
-        output, code = await command(path, text, self.event)
+        item = current_work.get()
+        output, code = await command(path, text, self.event, item.write if item else None)
         if code:
             raise RuntimeError(output)
         return output
 
     async def scheduled(self, payload):
         return await self.model(payload, label="cron")
+
+    async def tracked_teammate(self, member, assignment, mailbox):
+        async def execute():
+            return await self.teammate(member, assignment, mailbox)
+
+        if not self.active_work:
+            return await execute()
+        return await self.active_work.run(self.task, "subagent", member["name"],
+                                          assignment["subject"] if assignment else "处理队友消息", execute)
 
     async def teammate(self, member, assignment, mailbox, *, journal=None):
         team = self.collaboration.team
@@ -202,7 +214,7 @@ class Capabilities:
                 [{"role": "user", "content": request}], worker.schemas(allowed),
                 lambda tool, args, call_id=None: worker.invoke(tool, args, allowed, call_id,
                                                                actor=f"team/{name}" if journal else "agent"),
-                event, lambda *_: None, save, **({"journal": journal} if journal else {}),
+                event, record_work_text, save, **({"journal": journal} if journal else {}),
             )
         finally:
             if isolated_review:
@@ -218,7 +230,7 @@ class Capabilities:
         mailbox = team.inbox(name, mark_read=False)
         key = member["task"]
         if key is None and mailbox:
-            return await team.run_idle(name, [], self.teammate)
+            return await team.run_idle(name, [], self.tracked_teammate)
         if key is None:
             lease = team.claim_ready(name)
             if lease is None:
@@ -248,18 +260,23 @@ class Capabilities:
 
         async def work():
             assignment = self.planning.get(key)
+            active_item = current_work.get()
             if member["plan"] == "rejected":
                 raise ValueError("队友计划已拒绝")
             if member["require_plan"] and member["plan"] != "approved":
                 plan = await self.teammate(member, assignment, [])
                 return {"task": key, "status": "waiting_plan", "detail": plan}
             if worktrees.binding_for(key) is None:
+                if active_item:
+                    active_item.phase("等待工作树审批")
                 if "worktree_create" in self.tools.disabled:
                     raise PermissionDenied("项目已停用任务工作树创建")
                 self.tools.policy.check("worktree_create", {"task_id": key}, True)
                 if not await worktrees.create(key, create_approval, owner=name, lease_version=version):
                     raise PermissionDenied("任务工作树未获批准")
             assignment = await team.start_claimed(name, key, version, worktrees)
+            if active_item:
+                active_item.phase(assignment["subject"])
             store = self.agent.store
             binding = worktrees.binding_for(key)
             lease = {"task_id": key, "owner": name, "lease_version": version}
@@ -274,11 +291,16 @@ class Capabilities:
                 outcome = team.report_claim(name, key, version, result["detail"], success=result["success"])
                 terminal = "已完成" if result["success"] else "失败"
                 return outcome
+            except asyncio.CancelledError:
+                terminal = "已停止"
+                raise
             finally:
                 store.state(key, run, terminal)
 
         team.runners.add(name)
-        worker = asyncio.create_task(work())
+        kind = "subagent" if member["require_plan"] and member["plan"] != "approved" else "worktree"
+        action = "生成执行计划" if kind == "subagent" else self.planning.get(key)["subject"]
+        worker = asyncio.create_task(self.active_work.run(self.task, kind, name, action, work) if self.active_work else work())
         try:
             renew()
             while not (await asyncio.wait({worker}, timeout=HEARTBEAT_SECONDS))[0]:
@@ -288,7 +310,8 @@ class Capabilities:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
             cancelled = isinstance(error, asyncio.CancelledError)
-            result = team.report_claim(name, key, version, "队友执行已取消" if cancelled else str(error), success=False)
+            stopped = cancelled or isinstance(error, WorkStopped)
+            result = team.report_claim(name, key, version, "队友执行已取消" if stopped else str(error), success=False)
             if cancelled:
                 self.event("team_result", dict(result, name=name))
                 raise
@@ -330,7 +353,7 @@ class Capabilities:
                 if isinstance(answer, ApprovalFeedback):
                     updates.append(f"{name} · 用户拒绝 · 用户的修改意见：{answer.text}")
                 continue
-            result = await team.run_idle(name, tasks, self.teammate)
+            result = await team.run_idle(name, tasks, self.tracked_teammate)
             if result is None:
                 continue
             if result.get("success") is False:

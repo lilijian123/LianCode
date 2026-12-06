@@ -21,7 +21,7 @@ from .transport import LocalSessionServer, SessionWriterActive, exclusive_sessio
 from ..storage import Store
 
 
-async def _serve(store, token, port, model, desktop=False):
+async def _serve(store, token, port, model, desktop=False, notice_floor=None):
     # The caller holds the database writer lock. Windows shell children belong to kill-on-close jobs.
     cooperating_writer = os.name == "nt"
 
@@ -89,6 +89,7 @@ async def _serve(store, token, port, model, desktop=False):
                                         permission_mode=desktop_permission_mode.get(),
                                         coordinator=True, cooperating_writer=cooperating_writer,
                                         code_checkpoint=desktop,
+                                        active_work=bridge.active_work if bridge else None,
                                         steer=service.steering(task),
                                         referenced_text=referenced_text, images=images,
                                         execution_has_ended=execution_has_ended if cooperating_writer else None,
@@ -100,7 +101,7 @@ async def _serve(store, token, port, model, desktop=False):
                            if provider_runtime else client)
                 return await run(Agent(store, primary, fallback=backup))
 
-        bridge = DesktopSessionServer(store, token, dispatch, client) if desktop else None
+        bridge = DesktopSessionServer(store, token, dispatch, client, notice_floor) if desktop else None
         if bridge:
             providers = bridge.providers
             providers.migrate_legacy(store.settings("models"), store.settings("ui").get("connection"))
@@ -152,11 +153,12 @@ def main():
                 return
             if args.model and args.model not in store.settings("models"):
                 parser.error("--model 必须是已保存的模型连接名称")
+            notice_floor = store.desktop_notice_cursor() if args.desktop_bridge else None
             interrupt_for_recovery(store)
             if args.desktop_bridge:
                 recover_desktop_work(store)
             store.interrupt_transport_submissions()
-            asyncio.run(_serve(store, token, args.port, args.model, args.desktop_bridge))
+            asyncio.run(_serve(store, token, args.port, args.model, args.desktop_bridge, notice_floor))
     except SessionWriterActive:
         if args.desktop_bridge:
             print(json.dumps({"status": "error", "code": "database_in_use",

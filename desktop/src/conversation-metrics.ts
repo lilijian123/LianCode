@@ -1,5 +1,31 @@
 import type {Model, SessionEvent, TaskBudget} from './session';
 
+export const contextSections = ['system_and_rules', 'memory', 'history', 'tool_outputs', 'remaining'] as const;
+type ContextSection = typeof contextSections[number];
+type ContextReport = {input_tokens: number; limit: number; estimated: boolean; cached_tokens?: number | null;
+  breakdown?: Record<ContextSection, {tokens: number; percent: number}>; compact_percent?: number; purpose?: string};
+
+export function contextTone(fill: number | null) {
+  return fill === null ? 'neutral' : fill > 85 ? 'critical' : fill >= 65 ? 'warning' : 'normal';
+}
+
+export type CompactOutcome = 'saved' | 'empty' | 'failed' | 'stopped';
+
+export function compactOutcome(events: SessionEvent[], request: string): {outcome: CompactOutcome; savedTokens: number} | null {
+  const finished = events.findLast(event => event.kind === 'transport_finished'
+    && (event.data as {request_id: string}).request_id === request);
+  if (!finished) return null;
+  const submitted = events.findLast(event => event.kind === 'transport_submitted'
+    && (event.data as {request_id: string}).request_id === request);
+  const result = submitted && events.findLast(event => event.kind === 'compact_result'
+    && event.seq > submitted.seq && event.seq < finished.seq);
+  if (result) {
+    const data = result.data as {outcome: CompactOutcome; saved_tokens?: number};
+    return {outcome: data.outcome, savedTokens: data.saved_tokens ?? 0};
+  }
+  return {outcome: (finished.data as {status: string}).status === '已停止' ? 'stopped' : 'failed', savedTokens: 0};
+}
+
 export function conversationModel(models: Pick<Model, 'name'>[], fallback: string | null, choice?: string, previous?: string) {
   return [choice, previous, fallback].find(name => models.some(model => model.name === name)) ?? models[0]?.name ?? '';
 }
@@ -9,12 +35,13 @@ export function conversationMetrics(events: SessionEvent[], model?: Model, alias
   const connection = start?.kind === 'run_started' ? (start.data as {connection?: string}).connection : undefined;
   const current = connection && (aliases?.[connection] ?? connection) === model?.name;
   const measurement = current && start ? events.findLast(event => event.seq > start.seq && event.kind === 'context_window') : undefined;
-  const report = measurement?.data as {input_tokens: number; limit: number; estimated: boolean; cached_tokens?: number | null} | undefined;
+  const report = measurement?.data as ContextReport | undefined;
   const input = report?.input_tokens ?? null;
   const limit = report?.limit ?? model?.context_tokens ?? null;
   const cached = report?.cached_tokens ?? null;
   return {
     input, limit, cached, estimated: report?.estimated ?? false,
+    breakdown: report?.breakdown, compactPercent: report?.compact_percent,
     fill: input !== null && limit ? Math.min(input / limit * 100, 100) : null,
     cache: cached !== null && input && cached <= input ? cached / input * 100 : null,
   };
@@ -25,7 +52,10 @@ export function sessionSpend(events: SessionEvent[]) {
   let missing = 0;
   let rounds = 0;
   for (const event of events) {
-    if (event.kind === 'context_window' && (event.data as {estimated?: boolean}).estimated) rounds++;
+    if (event.kind === 'context_window') {
+      const report = event.data as ContextReport;
+      if (report.estimated && report.purpose !== 'compaction') rounds++;
+    }
     if (event.kind !== 'usage') continue;
     const record = event.data as {cost?: string; currency?: string};
     const cost = Number(record.cost);

@@ -7,10 +7,11 @@ from pathlib import Path
 import httpx
 
 from ..collaboration import Teams, Worktrees
+from ..collaboration.active import WorkStopped, current_work, record_work_text
 from ..extensions.mcp import discover_configured_mcp, register_mcp
 from ..extensions.skills import Skills
 from ..memory import ContextLimit, SessionContext, context
-from ..memory.context import size, supervised_context
+from ..memory.context import context_measurement, supervised_context
 from ..memory.maintenance import register_memory_tools
 from ..memory.project import project_context_sections
 from ..preferences import workbench_settings
@@ -67,6 +68,8 @@ class Agent:
 
         def event(kind, data):
             self.store.event(task, run, kind, data)
+            if item := current_work.get():
+                item.tool_event(kind, data)
             emit(kind, data)
 
         def state(status, detail=""):
@@ -190,7 +193,7 @@ class Agent:
                        approve=None, direct=None, unattended=False, job_control=None, run=None, *, hooks, workspace,
                        mcp_connections, preferences, coordinator=False, cooperating_writer=False,
                        permission_mode: PermissionMode = "ask", project_sources=(), free_conversation=False,
-                       referenced_text="", images=(), steer=None):
+                       referenced_text="", images=(), steer=None, active_work=None):
         directory = (f"这是自由对话，独立工作目录为 {project}，无关联项目。" if free_conversation
                      else f"当前项目目录为 {project}。")
         identity = (f"你是 LianCode 的编程助手。{directory}仅以工具实际运行结果汇报检查。"
@@ -224,7 +227,7 @@ class Agent:
             if candidates:
                 event("memory_candidates", {"items": candidates})
             capabilities = Capabilities(self, task, project, config, secret, tools, event, approve,
-                                        coordinator=coordinator, cooperating_writer=cooperating_writer)
+                                        coordinator=coordinator, cooperating_writer=cooperating_writer, active_work=active_work)
             capabilities.register()
         skill_context = ""
 
@@ -238,13 +241,16 @@ class Agent:
                 allowed_names = allowed_tools & set(child["tools"]) - {"delegate"}
                 child_history = [{"role": "user", "content": request}]
                 event("tool", {"name": f"子代理/{name}", "summary": f"开始委派 · {request}"})
-                try:
+                async def execute():
                     rules = supervised_context(f"{identity}\n子代理职责：{child['role']}", skill_context, memory, [], [])
-                    result = await self.loop(config, secret, rules,
-                                             child_history, tools.schemas(allowed_names),
-                                             partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}"),
-                                             event, lambda *_: None,
-                                             lambda _: None, images=images if action == "/agent" else ())
+                    return await self.loop(config, secret, rules, child_history, tools.schemas(allowed_names),
+                                           partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}"),
+                                           event, record_work_text, lambda _: None, images=images if action == "/agent" else ())
+
+                try:
+                    result = await (active_work.run(task, "subagent", name, request, execute) if active_work else execute())
+                except WorkStopped:
+                    result, status = "用户已终止子代理", "cancelled"
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, ContextLimit) as error:
                     reason = str(error) if isinstance(error, ContextLimit) else connection_error(error)
                     result = f"子代理失败 · {name} · {reason}"
@@ -339,14 +345,24 @@ class Agent:
                             lease=team.records.load().get("claims", {}),
                         )
 
-                    return await session.prepare(rules, model_schemas, config.context_tokens, summarize, event, force,
-                                                 compact_percent=preferences["compact_percent"],
-                                                 save_checkpoint=save_checkpoint)
+                    percent = preferences["compact_percent"]
+                    messages = await session.prepare(rules, model_schemas, config.context_tokens, summarize, event, force,
+                                                     compact_percent=percent, save_checkpoint=save_checkpoint)
+                    return messages, rules, memory, percent
 
                 if action == "/compact":
                     previous = session.cutoff
-                    await prepare(force=True)
-                    result = "已保存会话摘要" if session.cutoff > previous else "当前没有可压缩的历史"
+                    messages, rules, memory, percent = await prepare(force=True)
+                    schemas = model_schemas if config.tool_calling is not False else []
+                    report = context_measurement(messages, schemas, rules, memory, config.context_tokens, percent)
+                    event("context_window", dict(report, purpose="compaction"))
+                    if session.cutoff > previous:
+                        outcome, result = "saved", "已保存会话摘要"
+                    elif session.compaction_unavailable:
+                        outcome, result = "failed", "摘要压缩失败"
+                    else:
+                        outcome, result = "empty", "当前没有可压缩的历史"
+                    event("compact_result", {"outcome": outcome, "saved_tokens": session.compaction_savings})
                     emit("text", result)
                     self.store.add_message(task, {"role": "assistant", "content": result})
                     return
@@ -378,10 +394,15 @@ class Agent:
                 history.extend(steer(True))
             if capabilities and (notes := capabilities.drain()):
                 save([{"role": "user", "content": "后台任务完成\n" + notes, "origin": "internal"}])
-            messages = await prepare(force=recover_context) if prepare else context(rules, history, schemas, config.context_tokens)
-            if prepare and journal:
-                event("context_window", {"input_tokens": size(messages) + size(schemas),
-                                         "limit": config.context_tokens, "estimated": True})
+            if prepare:
+                messages, context_rules, memory, compact_percent = await prepare(force=recover_context)
+                advertised = schemas if config.tool_calling is not False else []
+                report = context_measurement(messages, advertised, context_rules, memory,
+                                             config.context_tokens, compact_percent)
+                if journal:
+                    event("context_window", report)
+            else:
+                messages = context(rules, history, schemas, config.context_tokens)
             partial = []
             thinking = []
             thinking_ms = 0
@@ -427,8 +448,12 @@ class Agent:
                 raise
             event("usage", usage)
             if prepare and journal and (input_tokens := usage.get("prompt_tokens")) is not None:
-                event("context_window", {"input_tokens": input_tokens, "limit": usage.get("context_limit", config.context_tokens),
-                                         "estimated": False, "cached_tokens": usage.get("cached_tokens")})
+                limit = usage.get("context_limit", config.context_tokens)
+                if self.fallback and usage.get("connection") == self.fallback[1].name:
+                    advertised = schemas if self.fallback[1].tool_calling is not False else []
+                    report = context_measurement(messages, advertised, context_rules, memory, limit, compact_percent)
+                event("context_window", dict(report, input_tokens=input_tokens, estimated=False,
+                                             cached_tokens=usage.get("cached_tokens")))
             rounds += 1
             recover_context = False
             group = [message]

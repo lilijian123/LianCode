@@ -10,12 +10,13 @@ from .worktrees import Worktrees
 
 
 class Collaboration:
-    def __init__(self, store, scope, project, planning):
+    def __init__(self, store, scope, project, planning, active_work=None):
         self.jobs = BackgroundJobs(store, scope)
         self.cron = CronScheduler(store, scope)
         self.team = Teams(store, scope, planning)
         self.worktrees = Worktrees(store, scope, project, planning)
         self.planning = planning
+        self.active_work = active_work
 
     def register(self, registry, approve, run_command=None, run_scheduled=None, run_team=None, *, poll_team=None):
         async def require_approval(description, reason):
@@ -43,7 +44,13 @@ class Collaboration:
             risk = "子进程使用当前账户权限，可访问项目外资源。"
             await require_approval(ApprovalPrompt(f"启动后台命令\n{target}\n命令：{command}\n{risk}",
                 {"kind": "command", "target": str(target), "command": command, "risk": risk}), "后台命令未获批准")
-            return self.jobs.start(label, lambda: run_command(command, str(target)))
+            async def execute():
+                return await run_command(command, str(target))
+
+            async def tracked():
+                return await self.active_work.run(int(self.jobs.records.scope), "command", label, command, execute)
+
+            return self.jobs.start(label, tracked if self.active_work else execute)
 
         async def schedule(label, expression, payload, one_shot, durable):
             await require_approval(f"新建计划 {label}\nCron：{expression}\n任务：{payload}", "计划未获批准")

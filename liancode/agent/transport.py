@@ -10,6 +10,7 @@ from contextvars import Context
 from hashlib import sha256
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
+from time import monotonic
 from typing import NotRequired, TypedDict
 
 from ..storage import Store
@@ -310,7 +311,8 @@ class LocalSessionServer:
             return {"ok": False, "error": receipt}
         running = asyncio.create_task(self._run(task, prompt))
         self._runs[task] = running
-        running.add_done_callback(lambda completed: self._finish(task, request_id, completed))
+        started = monotonic()
+        running.add_done_callback(lambda completed: self._finish(task, request_id, completed, started))
         return {"ok": True, "duplicate": False}
 
     async def _run(self, task: int, prompt: str) -> str:
@@ -335,7 +337,7 @@ class LocalSessionServer:
 
         return await self._dispatch(task, prompt, emit, approve)
 
-    def _finish(self, task: int, request_id: str, completed: asyncio.Task[str]):
+    def _finish(self, task: int, request_id: str, completed: asyncio.Task[str], started: float):
         self._runs.pop(task)
         if completed.cancelled():
             status = "已停止"
@@ -344,7 +346,11 @@ class LocalSessionServer:
         else:
             status = completed.result()
         self.store.event(task, None, "transport_finished", {"request_id": request_id, "status": status})
+        self._finished_notice(task, status, monotonic() - started)
         self._finish_inputs(task, status)
+
+    def _finished_notice(self, task, status, elapsed):
+        pass
 
     def _finish_inputs(self, task, status):
         inputs = self.store.session_inputs(task)

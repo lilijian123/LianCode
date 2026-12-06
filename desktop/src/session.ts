@@ -46,8 +46,10 @@ export type Approval = {approval_id: string; description: string; can_reuse?: bo
 type Message = {role: string; content?: string | null; origin?: string; thinking?: {text?: string; elapsed_ms?: number}};
 export type SessionInput = {id: string; kind: 'queue' | 'steer'; prompt: string};
 export type TaskBudget = {cost: string; currency: string; rounds: number};
-export type Snapshot = {task: Task; active: boolean; event_seq: number; messages: Message[]; message_ids?: number[];
-  inputs?: SessionInput[]; budget?: TaskBudget; run_budget?: TaskBudget; approval: Approval | null};
+export type BackgroundWork = {id: string; kind: 'command' | 'subagent' | 'worktree'; label: string; action: string;
+  started_ms: number; log: string; status: 'running' | 'stopping' | 'completed' | 'stopped' | 'failed'; truncated: boolean};
+export type Snapshot = {task: Task; active: boolean; event_seq: number; messages: Message[]; message_ids?: number[]; compact_percent?: number;
+  inputs?: SessionInput[]; budget?: TaskBudget; run_budget?: TaskBudget; approval: Approval | null; background_work?: BackgroundWork[]};
 export type SessionEvent = {seq: number; kind: string; data: unknown; run?: number | null};
 export type SessionView = {snapshot: Snapshot; events: SessionEvent[]};
 export type SessionFrame = SessionView & {ok: true; from_seq: number};
@@ -68,9 +70,11 @@ export type CommandExtensions = Partial<Record<'skills' | 'agents', Record<strin
 
 export function commandHints(extensions: CommandExtensions, query: string) {
   const commands = [
+    {input: '/doctor', description: '检查本地服务与连接'},
+    {input: '/compact', description: '压缩已保存的对话上下文'},
+    {input: '/clear', description: '在当前项目开启空白对话'},
     {input: '/goal ', description: '设置本轮执行目标'},
     {input: '/goal status', description: '查看当前执行目标'},
-    {input: '/compact', description: '压缩已保存的对话上下文'},
     ...Object.entries(extensions.skills ?? {}).filter(([, item]) => item.enabled).map(([name, item]) =>
       ({input: `/skill ${name}\n`, description: item.description || '加载技能'})),
     ...Object.entries(extensions.agents ?? {}).filter(([, item]) => item.enabled).map(([name, item]) =>

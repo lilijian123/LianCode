@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
+from time import monotonic
 
 import keyring
 
@@ -12,7 +13,8 @@ from .providers import open_http_client
 from .runtime import Agent
 
 
-async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None, steering=None, finish_inputs=None):
+async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None, steering=None, finish_inputs=None,
+                           active_work=None):
     if runs:
         return
     models = store.settings("models")
@@ -50,6 +52,8 @@ async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None
                     secret = keyring.get_password(KEYRING_SERVICE, config.name) or ""
                     runner = Agent(store, agent.client, agent.hooks, fallback=backup) if backup else agent
                 options = {"steer": steering(task_id)} if steering else {}
+                if active_work:
+                    options["active_work"] = active_work
                 status = await runner.run(task_id, task["project"], connection, secret, prompt, lambda *_: None,
                                           unattended=True, **context, **options)
                 final_status = status
@@ -61,6 +65,7 @@ async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None
                 raise RuntimeError("计划任务执行失败，详情请查看原会话")
             return status
 
+        started = monotonic()
         worker = asyncio.create_task(scheduler.tick(execute, retry_failed=False))
         runs[task_id] = worker
         try:
@@ -70,16 +75,17 @@ async def run_due_schedule(store, runs, agent, *, providers=None, workspace=None
                 raise
         finally:
             runs.pop(task_id, None)
-            store.event(task_id, None, "schedule_finished", {"title": task["title"]})
+            store.event(task_id, None, "schedule_finished", {"title": task["title"], "status": final_status,
+                                                              "elapsed": monotonic() - started})
             if finish_inputs:
                 finish_inputs(task_id, final_status)
         return
 
 
 async def poll_schedules(store, runs, agent, *, providers=None, workspace=None, blocked=lambda: False,
-                         steering=None, finish_inputs=None):
+                         steering=None, finish_inputs=None, active_work=None):
     while True:
         await asyncio.sleep(15)
         if not blocked() and workbench_settings(store)["cron_enabled"]:
             await run_due_schedule(store, runs, agent, providers=providers, workspace=workspace,
-                                   steering=steering, finish_inputs=finish_inputs)
+                                   steering=steering, finish_inputs=finish_inputs, active_work=active_work)
