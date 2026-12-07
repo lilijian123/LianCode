@@ -1,8 +1,8 @@
-# LianCode 终端前端方案
+# LianCode Ink 终端
 
 ## 技术选型与架构映射
 
-纯终端界面使用 Node.js 22+、TypeScript、React 19 和 Ink 7。Ink 的 `Box` 用 Yoga 的 Flexbox 在终端网格里分配宽高、间距和对齐，替代 QWidget 容器和 QVBoxLayout/QHBoxLayout。`Text` 按终端列绘制文字，承载颜色、换行、文本截断和状态标签。
+终端界面使用 Node.js 22+、TypeScript、React 19 和 Ink 7。Ink 的 `Box` 和 `Text` 负责终端布局。终端连接独立启动的 Python 会话服务，可继续 Tauri 桌面端已保存的任务。
 
 | 当前桌面端 | 终端前端 | 行为 |
 | --- | --- | --- |
@@ -11,14 +11,14 @@
 | 对话正文 | 消息视图与活动响应 | 用户消息靠右，LianCode 回复和执行信息靠左，支持流式追加和翻页 |
 | 多行输入框 | `Composer` 与 `useInput`、`usePaste` | 单入口处理自然语言和斜杠命令，区分按键与多行粘贴 |
 | 权限对话框 | 内联审批 `ApprovalPanel` | 显示工具、目标和预计影响，审批获得按键优先权 |
-| 状态与用量 | `StatusBar` | 显示运行、等待审批、失败和中断。连接真实后端后补齐模型名称、Token 和费用 |
-| 停止按钮与差异页 | Esc/Ctrl+C 与执行事件 | 取消活动运行并保留已接收输出。生产回滚使用独立变更预览并审批 |
+| 运行状态 | `StatusBar` | 显示当前模式、运行与审批状态 |
+| 停止按钮 | Esc 或 Ctrl+C | 取消活动运行并保留已接收输出 |
 
 流式接口采用 TypeScript `AsyncIterable`，取消采用 `AbortController`。示例在一个 `useInput` 中按当前模式分发按键。增加项目面板后，用 `useFocus` 和 `useFocusManager` 管理可切换区域，模态区域仍应独占快捷键入口。参考 [Ink 官方说明](https://github.com/vadimdemedes/ink)。
 
 ### 交互与状态
 
-React `useReducer` 管理会话、运行 ID、执行阶段和审批请求。输入草稿与审批选项留在组件本地。活动运行由 ref 保存取消控制器与审批回执，过期事件按运行 ID 丢弃。先用 props 传递，跨多视图共享时升级到 Context 和 reducer。需要独立事件源和按字段订阅时再评估 Zustand。
+演示会话由 React `useReducer` 管理。连接本机服务时，`LocalSessionClient` 消费会话快照和增量事件，输入草稿与审批选项由界面管理。
 
 Enter 发送，Ctrl+O 换行，支持上报组合键的终端也可用 Shift+Enter。方向键可移动输入光标，多行粘贴从光标处插入。PageUp 和 PageDown 翻阅对话。审批中 Tab 切换，Enter 确认，默认选中拒绝。可复用的本地文件操作会提供本轮同文件同类操作授权，换文件、工具或执行者时重新判断。Esc 中断，运行期间 Ctrl+C 也会中断，空闲时 Ctrl+C 退出。`/help` 查看命令，`/tool demo.txt` 触发模拟审批，`/rollback` 撤销最后一轮演示对话。
 
@@ -74,11 +74,9 @@ Enter 提交输入，审批界面支持 Y 与 N。Esc 停止当前运行。Ctrl+
 
 `npm test` 会重新编译并测试演示交互、本机会话请求与断线补读。
 
-## 迁移步骤
+## 功能范围
 
-1. **在 Ink 内选择会话和项目。** 实现 `/project` 和 `/sessions`，沿用首条消息生成会话的规则。
-2. **接通审阅与回滚。** `/diff` 拉取 Python 的工作区审阅数据。真实 `/rollback` 由 Python 先生成属于本轮的变更清单，检查当前文件与写后版本是否一致，再展示作用范围并等待审批。遇到用户后续修改时保留冲突并提示人工处理。
-3. **逐项迁移常用面板。** 按模型配置、工具结果、工作流、后台任务的顺序接线。用同一测试项目比对两端的会话、审批记录、差异和取消行为。
+终端连接模式从已有会话开始，通过 `/sessions` 选择任务。当前模型管理、工作区 Diff 与快照回滚、上下文构成仪表、`/doctor` 体检和后台任务面板由 [桌面工作台](../README.md#工作台) 提供。终端的 `/rollback` 仅用于演示对话。
 
 ## 避坑清单
 
