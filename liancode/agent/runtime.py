@@ -16,13 +16,22 @@ from ..memory.maintenance import register_memory_tools
 from ..memory.project import project_context_sections
 from ..preferences import workbench_settings
 from ..orchestration import Planning
-from ..tools import ToolOutcome, Tools, WorkspaceReview, schema
+from ..tools import BUILTINS, ToolOutcome, Tools, WorkspaceReview, schema
 from ..tools.checkpoint import RoundCheckpoint
 from ..tools.permissions import ApprovalChoice, ApprovalFeedback, PermissionMode
 from .capabilities import Capabilities
 from .model import IncompleteModelStream, ModelContextOverflow, connection_error, retry_model, stream, transient_model_error
 from .hooks import Hooks
 from .recovery import recover_expired_leases
+
+
+class RunHalted(Exception):
+    """A known non-success result, not a transport or model failure."""
+
+    def __init__(self, reason, detail):
+        super().__init__(detail)
+        self.reason = reason
+        self.status = {"failed": "失败", "paused": "已暂停", "denied": "已拒绝", "cancelled": "已停止"}[reason]
 
 
 class Agent:
@@ -158,6 +167,8 @@ class Agent:
                                 cooperating_writer=cooperating_writer, preferences=preferences, **options)
         except asyncio.CancelledError:
             status, reason = "已停止", "cancelled"
+        except RunHalted as error:
+            status, reason, detail = error.status, error.reason, str(error)
         except ContextLimit as error:
             detail = str(error)
         except (httpx.HTTPError, ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
@@ -244,13 +255,16 @@ class Agent:
                 async def execute():
                     rules = supervised_context(f"{identity}\n子代理职责：{child['role']}", skill_context, memory, [], [])
                     return await self.loop(config, secret, rules, child_history, tools.schemas(allowed_names),
-                                           partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}"),
+                                           partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}",
+                                                   return_outcome=True),
                                            event, record_work_text, lambda _: None, images=images if action == "/agent" else ())
 
                 try:
                     result = await (active_work.run(task, "subagent", name, request, execute) if active_work else execute())
                 except WorkStopped:
                     result, status = "用户已终止子代理", "cancelled"
+                except RunHalted as error:
+                    result, status = str(error), error.reason
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, ContextLimit) as error:
                     reason = str(error) if isinstance(error, ContextLimit) else connection_error(error)
                     result = f"子代理失败 · {name} · {reason}"
@@ -300,13 +314,14 @@ class Agent:
                 skill_context = "可按需加载的 Skill\n" + listing
 
             model_schemas = tools.schemas(allowed_tools)
-            return_tool = partial(tools.invoke, allowed=allowed_tools)
+            return_tool = partial(tools.invoke, allowed=allowed_tools, return_outcome=True)
             if job_control and capabilities:
                 job_control(capabilities.collaboration.jobs.cancel)
+            outcome = None
             if direct:
-                result = await return_tool(*direct)
+                outcome = await return_tool(*direct)
             elif action == "/agent":
-                result = await return_tool("delegate", {"name": name, "request": body + material})
+                outcome = await return_tool("delegate", {"name": name, "request": body + material})
             elif action == "/goal" and capabilities and (name in ("status", "clear") or not (name or body.strip())):
                 result = json.dumps(capabilities.goal.clear() if name == "clear" else capabilities.goal.status(),
                                     ensure_ascii=False)
@@ -370,8 +385,13 @@ class Agent:
                                 lambda group: self.store.add_messages(task, group), prepare, capabilities,
                                 journal=(task, run) if run is not None else None, images=images, steer=steer)
                 return
+            if outcome is not None:
+                result = outcome.output
             emit("text", result)
             self.store.add_message(task, {"role": "assistant", "content": result})
+            if outcome is not None and outcome.status != "completed":
+                tool = direct[0] if direct and direct[0] in BUILTINS else "当前操作"
+                raise RunHalted(outcome.status, f"{tool} 未完成，请查看工具详情。")
             if direct and capabilities:
                 await capabilities.wait_background()
                 if notes := capabilities.drain():
@@ -389,9 +409,12 @@ class Agent:
         tool_batches = 0
         rounds = 0
         recover_context = False
+        last_failure = None
+        repeats = 0
         while rounds < config.max_rounds:
             if steer and steer():
                 history.extend(steer(True))
+                last_failure = None
             if capabilities and (notes := capabilities.drain()):
                 save([{"role": "user", "content": "后台任务完成\n" + notes, "origin": "internal"}])
             if prepare:
@@ -461,29 +484,48 @@ class Agent:
             parsed = []
             for call in calls:
                 function = call["function"]
+                raw = function["arguments"]
                 try:
-                    arguments = json.loads(function["arguments"])
+                    arguments = json.loads(raw)
                     if not isinstance(arguments, dict):
                         raise ValueError("expected a JSON object")
                 except ValueError:
                     # Some providers validate the stored tool-call arguments on the next request.
                     function["arguments"], arguments = "{}", None
-                parsed.append(arguments)
+                parsed.append((arguments, raw))
             durable = bool(calls and journal)
             if durable:
                 self.store.start_tool_batch(*journal, message)
             if calls:
                 tool_batches += 1
+            pause = ""
             try:
-                for index, (call, arguments) in enumerate(zip(calls, parsed)):
+                for index, (call, (arguments, raw)) in enumerate(zip(calls, parsed)):
                     name = call["function"]["name"]
-                    if steer and steer():
+                    failure = None
+                    if pause:
+                        # Complete the batch with definite non-execution receipts, not unknown effects.
+                        result = "任务已暂停，此工具未执行。"
+                    elif steer and steer():
                         result = "用户已发出转向指令，本次尚未开始的工具调用未执行。"
                     elif arguments is None:
                         result = "工具参数必须是一个完整的 JSON 对象。请纠正参数后重新调用此工具。"
                         event("model_format_retry", {"tool": name})
+                        failure = (name, raw.strip(), "malformed", result)
                     else:
-                        result = await invoke(name, arguments, call_id=call["id"])
+                        outcome = await invoke(name, arguments, call_id=call["id"])
+                        result = outcome.output if isinstance(outcome, ToolOutcome) else outcome
+                        if isinstance(outcome, ToolOutcome) and outcome.status != "completed":
+                            if outcome.status == "paused":
+                                pause = "子任务已暂停，请查看工具详情后继续。"
+                            failure = (name, json.dumps(arguments, sort_keys=True), outcome.status,
+                                       outcome.error_digest or result)
+                    if failure is not None:
+                        repeats = repeats + 1 if failure == last_failure else 1
+                        if repeats >= 3:
+                            label = name if name in BUILTINS else "同一工具"
+                            pause = f"{label} 连续 3 次以相同参数返回相同错误。请查看工具详情，调整后继续。"
+                    last_failure = failure
                     if index == len(calls) - 1 and capabilities and tool_batches % 3 == 0:
                         if todos := capabilities.planning.todo_items():
                             result += "\n当前待办\n" + capabilities.planning.render_todo(todos)
@@ -504,11 +546,21 @@ class Agent:
             if not durable:
                 save(group)
             history.extend(group)
+            if pause:
+                raise RunHalted("paused", pause)
             if len(group) == 1:
                 if steer and steer():
                     continue
                 observed = [*messages, message]
-                follow_up = await capabilities.before_stop(observed) if capabilities else ""
+                follow_up = ""
+                if capabilities:
+                    stop = await capabilities.before_stop(observed)
+                    if stop.action == "pause":
+                        raise RunHalted("paused", stop.reason)
+                    if stop.action == "impossible":
+                        raise RunHalted("failed", "目标无法完成，请查看目标详情。")
+                    if stop.action == "block":
+                        follow_up = stop.reason
                 decision = await self.hooks.dispatch("Stop", {"message": message, "history": observed, "continue": follow_up})
                 if follow_up := decision["continue"]:
                     steering = {"role": "user", "content": follow_up, "origin": "internal"}

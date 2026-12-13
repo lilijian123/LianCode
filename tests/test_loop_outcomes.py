@@ -1,0 +1,158 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from liancode.agent import Agent, Hooks, ModelConnection
+from liancode.agent.desktop_notifications import completion_title
+from liancode.agent.transport import LocalSessionServer
+from liancode.storage import Store
+
+
+def reply(text):
+    return {"role": "assistant", "content": text}, {}
+
+
+def batch(*tools):
+    calls = [{"id": str(index), "type": "function", "function": {"name": name, "arguments": args}}
+             for index, (name, args) in enumerate(tools)]
+    return {"role": "assistant", "content": "", "tool_calls": calls}, {}
+
+
+class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        root = Path(work.name).resolve()
+        self.project = root / "project"
+        self.project.mkdir()
+        self.store = Store(root / "data.db")
+        self.task = self.store.new_task(str(self.project), "检查")
+        self.config = ModelConnection("fixture", "https://test.invalid/v1", "fixture")
+        self.hooks = Hooks()
+        self.agent = Agent(self.store, None, self.hooks)
+        self.approve = AsyncMock(return_value=False)
+
+    async def execute(self, *answers, prompt="检查", direct=None):
+        self.agent.request = AsyncMock(side_effect=answers)
+        return await self.agent.run(self.task, self.project, self.config, "", prompt,
+                                    lambda *_: None, approve=self.approve, direct=direct)
+
+    def last(self, kind):
+        return self.store.events(self.task, kind)[-1]["data"]
+
+    async def test_direct_failure_and_refusal_preserve_tool_receipt_but_not_success(self):
+        failed = await self.execute(direct=("read_file", {"path": "missing.txt"}))
+        self.assertEqual(failed, "失败")
+        self.assertEqual(self.last("session_ended")["reason"], "failed")
+        self.assertEqual(self.last("tool_finished")["status"], "failed")
+        self.assertIn("read_file", self.last("state")["detail"])
+        self.assertEqual(self.store.messages(self.task)[-1]["content"], self.last("tool_finished")["output"])
+
+        denied = await self.execute(direct=("write_file", {"path": "new.txt", "text": "sample"}))
+        self.assertEqual(denied, "已拒绝")
+        self.assertEqual(self.last("session_ended")["reason"], "denied")
+        self.assertEqual(self.last("tool_finished")["status"], "denied")
+        self.assertFalse((self.project / "new.txt").exists())
+        self.approve.assert_awaited_once()
+        self.agent.request.assert_not_awaited()
+
+    async def test_unavailable_explicit_delegate_fails(self):
+        self.assertEqual(await self.execute(prompt="/agent absent\n检查"), "失败")
+
+    async def test_goal_evaluation_error_pauses_and_future_turn_can_verify(self):
+        result = await self.execute(reply("已检查"), reply("invalid"), prompt="/goal 验证")
+        self.assertEqual(result, "已暂停")
+        self.assertIn("目标评估失败", self.last("state")["detail"])
+        self.assertNotIn("Expecting value", self.last("state")["detail"])
+        self.assertEqual(self.last("goal_status")["status"], "active")
+        self.assertEqual(self.last("session_ended")["reason"], "paused")
+        self.assertEqual(completion_title(result, 31), "任务已暂停")
+        success = reply(json.dumps({"ok": True, "reason": "验证通过"}))
+        self.assertEqual(await self.execute(reply("已复查"), success), "已完成")
+
+    async def test_goal_evaluation_block_limit_and_impossible_do_not_complete(self):
+        blocked = reply(json.dumps({"ok": False, "reason": "缺少证据"}))
+        result = await self.execute(*([reply("检查"), blocked] * 4), prompt="/goal 验证")
+        self.assertEqual(result, "已暂停")
+        self.assertIn("连续验证上限", self.last("state")["detail"])
+        impossible = reply(json.dumps({"ok": False, "reason": "前提不存在", "impossible": True}))
+        self.assertEqual(await self.execute(reply("无法处理"), impossible), "失败")
+        self.assertEqual(self.last("goal_status")["status"], "impossible")
+        self.assertIn("目标无法完成", self.last("state")["detail"])
+        self.assertNotIn("前提不存在", self.last("state")["detail"])
+
+    async def test_same_error_on_equivalent_json_pauses_mid_batch_and_retains_receipts(self):
+        one = ("read_file", '{"path":"missing","max_lines":3}')
+        two = ("read_file", '{ "max_lines": 3, "path": "missing" }')
+        write = ("write_file", '{"path":"later.txt","text":"later"}')
+        result = await self.execute(batch(one), batch(two), batch(one, write))
+        self.assertEqual(result, "已暂停")
+        self.assertEqual(self.agent.request.await_count, 3)
+        self.assertIn("read_file", self.last("state")["detail"])
+        self.assertNotIn("missing", self.last("state")["detail"])
+        self.assertEqual(len(self.store.events(self.task, "tool_finished")), 3)
+        self.approve.assert_not_awaited()
+        reopened = Store(self.store.path)
+        reopened.interrupt_unfinished()
+        self.assertEqual(reopened.events(self.task, "state")[-1]["data"]["status"], "已暂停")
+        receipts = [message for message in reopened.messages(self.task) if message["role"] == "tool"]
+        self.assertEqual(len(receipts), 4)
+        self.assertIn("未执行", receipts[-1]["content"])
+        self.assertNotIn("无法确认", receipts[-1]["content"])
+        self.assertEqual(await self.execute(batch(one), batch(one), batch(("list_files", '{"path":"."}')),
+                                            reply("已确认")), "已完成")
+
+    async def test_malformed_arguments_use_original_input_and_pause_before_round_limit(self):
+        result = await self.execute(*(batch(("read_file", value)) for value in ("{a", "{a", "{b", "{b", "{b")))
+        self.assertEqual(result, "已暂停")
+        self.assertEqual(self.agent.request.await_count, 5)
+        self.assertEqual(len(self.store.events(self.task, "model_format_retry")), 5)
+        self.assertFalse(self.store.events(self.task, "tool_finished"))
+        for row in self.store.messages(self.task):
+            if row.get("tool_calls"):
+                self.assertEqual(row["tool_calls"][0]["function"]["arguments"], "{}")
+
+    async def test_changed_arguments_and_success_reset_failed_attempts_without_extra_verification(self):
+        first = ("read_file", '{"path":"x","max_lines":0}')
+        second = ("read_file", '{"path":"y","max_lines":0}')
+        success = ("list_files", '{"path":"."}')
+        sequence = [first, first, second, second, success, second, second, success]
+        result = await self.execute(*(batch(tool) for tool in sequence), reply("已找到文件"))
+        self.assertEqual(result, "已完成")
+        self.assertEqual(self.agent.request.await_count, len(sequence) + 1)
+        self.assertEqual(await self.execute(reply("你好")), "已完成")
+        self.agent.request.assert_awaited_once()
+
+    async def test_changed_error_resets_repetitions(self):
+        errors = iter(("A", "A", "B", "B"))
+        self.hooks.on("PostToolUse", lambda report: dict(report, output=next(errors))
+                      if report["status"] == "failed" else report)
+        result = await self.execute(*(batch(("read_file", '{"path":"x"}')) for _ in range(4)),
+                                    batch(("list_files", '{"path":"."}')), reply("已确认"))
+        self.assertEqual(result, "已完成")
+        self.assertEqual([item["data"]["output"] for item in self.store.events(self.task, "tool_finished")][:4],
+                         ["A", "A", "B", "B"])
+
+    async def test_untrusted_tool_name_and_arguments_are_not_echoed_in_pause_detail(self):
+        untrusted = ("A secret in an unknown tool name", '{"note":"sensitive value"}')
+        result = await self.execute(*(batch(untrusted) for _ in range(3)))
+        self.assertEqual(result, "已暂停")
+        self.assertNotIn("secret", self.last("state")["detail"])
+        self.assertNotIn("sensitive", self.last("state")["detail"])
+
+    async def test_long_identical_errors_pause_even_when_receipt_links_differ(self):
+        self.hooks.on("PostToolUse", lambda report: dict(report, output="X" * 15000))
+        result = await self.execute(*(batch(("read_file", '{"path":"x"}')) for _ in range(3)))
+        self.assertEqual(result, "已暂停")
+        receipts = [message["content"] for message in self.store.messages(self.task) if message["role"] == "tool"]
+        self.assertEqual(len(set(receipts)), 3)
+        self.assertTrue(all("完整工具结果" in text for text in receipts))
+
+    async def test_paused_session_keeps_queue_until_explicit_resume(self):
+        server = LocalSessionServer(self.store, "token", None)
+        self.store.save("session_inputs", str(self.task), [{"kind": "steer", "prompt": "下一轮"}])
+        server._finish_inputs(self.task, "已暂停")
+        self.assertEqual(self.store.session_inputs(self.task), [{"kind": "queue", "prompt": "下一轮"}])
+        self.assertFalse(server._runs)

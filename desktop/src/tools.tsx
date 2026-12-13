@@ -6,6 +6,8 @@ import { ToolCallCard } from './activity';
 import {SelectMenu} from './overlays';
 import {EditAction, Help, SearchToggle} from './compact-controls';
 import type { SessionEvent } from './session';
+import {scheduleFields} from './everyday-tasks';
+import type {ScheduleMode} from './everyday-tasks';
 import './tools.css';
 
 type View = 'catalog' | 'results' | 'automation';
@@ -183,6 +185,51 @@ export function ToolsPanel({view, project, task, model, active, events, request,
   </div>;
 }
 
+function ScheduleForm({working, model, create}: {
+  working: boolean; model: string; create: (data: Record<string, unknown>) => Promise<boolean>;
+}) {
+  const [mode, setMode] = useState<ScheduleMode>('once');
+  const [error, setError] = useState('');
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (working || !model) return;
+    const form = event.currentTarget;
+    const values = new FormData(form);
+    setError('');
+    try {
+      const schedule = scheduleFields(mode, String(values.get('time') ?? ''), String(values.get('expression') ?? ''),
+        values.has('one_shot'));
+      const ok = await create({label: values.get('label'), payload: values.get('payload'), model, ...schedule});
+      if (ok) {
+        form.reset();
+        setMode('once');
+      }
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '无法创建计划。');
+    }
+  }
+  return <form className="tools-form" onSubmit={event => void save(event)}>
+    <label>名称<input name="label" required/></label>
+    <div className="tools-inline">
+      <div className="select-field">频率<SelectMenu label="频率" value={mode} disabled={working} onChange={value => {
+        setMode(value as ScheduleMode);
+        setError('');
+      }} options={[{value:'once', label:'下一次'}, {value:'daily', label:'每天'},
+        {value:'weekdays', label:'工作日（周一至周五）'}, {value:'custom', label:'自定义 Cron'}]}/></div>
+      {mode === 'custom'
+        ? <label>Cron（本地时间）<input name="expression" placeholder="0 8 * * *" required/></label>
+        : <label>本地时间<input name="time" type="time" defaultValue="08:00" required/></label>}
+    </div>
+    {mode === 'custom' && <label className="tools-checkbox"><input type="checkbox" name="one_shot"/>只执行一次</label>}
+    <label>到期执行内容<textarea name="payload" rows={3} required/></label>
+    <p className="muted">同一对话的计划共用创建计划时选定的模型。桌面服务运行时按本地时间检查，只使用只读工具。</p>
+    {error && <p className="tools-error" role="alert">{error}</p>}
+    <div className="tools-actions"><button className="primary-button" disabled={working || !model}>
+      {working ? '正在创建…' : '新建计划'}</button>
+      {!model && <span className="muted">请先选择模型</span>}</div>
+  </form>;
+}
+
 function AutomationPanel({data, model, working, active, action, submit}: {
   data: Automation; model: string; working: boolean; active: boolean;
   action: (action: string, values?: Record<string, unknown>) => Promise<boolean>;
@@ -253,15 +300,9 @@ function AutomationPanel({data, model, working, active, action, submit}: {
       </>}
       {tab === 'jobs' && data.jobs.map(row => record(row.id, row.label, row.status, row.result))}
       {tab === 'schedules' && <>
-        <EditAction label="新建计划" disabled={working}><form className="tools-form" onSubmit={form(values => action('cron_create',
-          {...Object.fromEntries(values), model, one_shot: values.has('one_shot')}), true)}>
-          <div className="tools-inline"><label>名称<input name="label" required/></label>
-            <label>五字段 Cron（本地时间）<input name="expression" placeholder="0 8 * * *" required/></label></div>
-          <label>到期执行内容<textarea name="payload" rows={3} required/></label>
-          <label className="tools-checkbox"><input type="checkbox" role="switch" name="one_shot" defaultChecked/>只执行一次</label>
-          <div className="tools-actions"><button className="primary-button" disabled={working || !model}>新建计划</button>
-            {!model && <span className="muted">选择模型</span>}</div>
-        </form></EditAction>
+        <EditAction label="新建计划" disabled={working}>
+          <ScheduleForm working={working} model={model} create={values => action('cron_create', values)}/>
+        </EditAction>
         {data.schedules.map(row => record(row.id, row.label, row.status, <>
           <p>{row.expression} · {row.one_shot ? '一次' : '重复'} · 错过 {row.missed} 次</p>
           <p>{row.payload}</p>{row.detail && <p>{row.detail}</p>}

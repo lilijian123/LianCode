@@ -43,9 +43,10 @@ import { ToolsPanel } from './tools';
 import { ThemeProvider, useTheme } from './theme';
 import { Titlebar } from './titlebar';
 import type { Pane } from './panels';
-import { buildConversation, commandHints, mergeSessionFrame } from './session';
+import { buildConversation, commandHints, executionOutcome, mergeSessionFrame } from './session';
 import { compactOutcome, conversationMetrics, conversationModel, sessionSpend, spendingAlerts } from './conversation-metrics';
 import type { CommandExtensions, ProjectDetails, RollbackFile, SessionEvent, SessionFrame, SessionView, Task, Workspace } from './session';
+import {draftFromTask, taskTemplates} from './everyday-tasks';
 import './styles.css';
 import { useConversationScroll } from './workbench-motion';
 import { useWorkbenchToast, WorkbenchToasts } from './workbench-toast';
@@ -79,7 +80,6 @@ type WorkspaceMenu = {point: Anchor; project: string; task?: Task};
 type WorkspaceAction = {kind: 'move' | 'delete' | 'delete-project'; project: string; task?: number; title: string};
 const noEvents: SessionEvent[] = [];
 const startupIcon = new URL('../src-tauri/icons/icon.png', import.meta.url).href;
-const starterPrompts = ['梳理项目结构', '检查近期变更', '运行项目测试'];
 const managementItems = {extensions: '扩展', memory: '记忆', catalog: '工具', automation: '自动化', results: '工具结果'} as const;
 type ManagementPage = keyof typeof managementItems;
 
@@ -364,10 +364,8 @@ function App() {
     ...inputs.map(input => input.prompt),
   ].filter((text): text is string => Boolean(text));
   const lastError = events.findLast(event => event.kind === 'transport_error');
-  const outcome = events.findLast(event =>
-    event.kind === 'transport_finished' || event.kind === 'state' || event.kind === 'sidecar_work_interrupted');
-  const status = approval ? '等待审批' : active ? `运行中 · ${toolActivitySummary(events)}`
-    : (outcome?.data as {status?: string} | undefined)?.status ?? '就绪';
+  const outcome = executionOutcome(events);
+  const status = approval ? '等待审批' : active ? `运行中 · ${toolActivitySummary(events)}` : outcome.status;
   const currentTask = workspace?.tasks.find(item => item.id === task);
   const projectName = (path: string) => path === FREE_PROJECT ? '自由对话' : workspace?.project_details?.[path]?.name ?? baseName(path);
   const projectDetails = project && project !== FREE_PROJECT ? workspace?.project_details?.[project] : undefined;
@@ -970,6 +968,19 @@ function App() {
     }
   }
 
+  const taskStarters = project ? taskTemplates[project === FREE_PROJECT ? 'free' : 'project'] : [];
+  function insertTaskDraft(text: string) {
+    setPrompt(previous => draftFromTask(previous, text));
+    setCommands(null);
+    setMention(null);
+    history.current = null;
+    window.requestAnimationFrame(() => {
+      const input = composer.current;
+      input?.focus();
+      if (input) input.setSelectionRange(input.value.length, input.value.length);
+    });
+  }
+
   const sections = (Object.entries(managementItems) as [ManagementPage, string][]).filter(([id]) =>
     id === 'extensions' || (id === 'memory' ? project && project !== FREE_PROJECT : id === 'results' ? task !== null : project));
   const managementIcons = {extensions: Boxes, memory: Brain, catalog: Terminal, automation: CalendarClock, results: GitCompareArrows};
@@ -985,6 +996,8 @@ function App() {
       run: () => {void select(project, null); composer.current?.focus();}}] : []),
     {id: 'settings', label: '打开设置', run: () => openSettings()},
     {id: 'sidebar', label: '切换侧栏', detail: 'Ctrl/Cmd + B', run: () => setSidebar(value => !value)},
+    ...(!setup ? taskStarters.map(item => ({id: 'starter:' + item.id, label: item.title,
+      detail: '常用任务 · ' + item.detail, run: () => insertTaskDraft(item.prompt)})) : []),
     ...sections.map(([id, label]) => ({id: `management:${id}`, label: `打开${label}`, run: () => setManagement(id)})),
     ...(project && project !== FREE_PROJECT ? [{id: 'files', label: '打开项目文件树',
       run: () => setPane('files')}] : []),
@@ -1115,8 +1128,8 @@ function App() {
         {empty && !setup && (task === null || currentSession) && <section className="welcome conversation-welcome">
           {project === FREE_PROJECT ? <>
             <img className="conversation-welcome-icon" src={startupIcon} alt=""/>
-            <h1>我们要构建什么？</h1>
-            <p>当前为自由对话模式</p>
+            <h1>今天想处理什么？</h1>
+            <p>自由对话 · 不绑定项目</p>
             <DropdownMenu label="绑定项目" trigger={<><FolderPlus size={15}/>绑定项目</>} items={projectChoices}/>
           </> : project ? <>
             <span className="conversation-welcome-icon" aria-hidden="true"><FolderOpen size={23}/></span>
@@ -1124,19 +1137,20 @@ function App() {
             <p className="welcome-project-path" title={projectPath}>
               {projectPath.length > 44 ? `…${projectPath.slice(-43)}` : projectPath}
             </p>
-            <div className="starter-prompts">
-              {starterPrompts.map(text => <button key={text} type="button" onClick={() => {
-                setPrompt(previous => previous.trim() ? `${previous}\n${text}` : text);
-                setCommands(null);
-                setMention(null);
-                history.current = null;
-                composer.current?.focus();
-              }}>{text}</button>)}
-            </div>
           </> : <>
             <h1>打开工作台</h1>
             {workspace && <button type="button" className="primary-button" onClick={addProject}><FolderPlus size={16}/> 添加项目</button>}
           </>}
+          {project && <div className="task-starters" aria-label="常用任务">
+            <div className="task-starters-heading"><strong>常用任务</strong><span>填入草稿，不会自动发送</span></div>
+            <div className="starter-prompts">
+              {taskStarters.map(item =>
+                <button key={item.id} type="button" onClick={() => insertTaskDraft(item.prompt)}>
+                  <strong>{item.title}</strong>
+                  <span>{item.detail}</span>
+                </button>)}
+            </div>
+          </div>}
           {project && !model && <button type="button" className="primary-button" onClick={() => openSettings('providers')}><Settings size={16}/> 配置模型</button>}
         </section>}
         {!empty && <div className="turns" ref={content}>
@@ -1206,6 +1220,23 @@ function App() {
               ? '回复中断' : '工具参数无效'}</span>
             <button type="button" className="secondary-button" disabled={!model || submitting}
               onClick={() => void send('请根据原始用户请求与已保存的回复和工具回执继续上一轮。先确认已完成的操作，补齐剩余内容或重新提交有效的工具参数。')}>继续 / 重试</button>
+          </div>}
+          {connected && !active && (status === '已暂停' || status === '已拒绝' ||
+            (status === '失败' && outcome.detail && !retryableReply && (!lastError || lastError.seq <= recentInput))) &&
+            <div className="alert" role="status">
+            <CircleAlert size={17}/><span>{status === '失败' ? '任务未完成' :
+              outcome.detail ? status + ' · ' + outcome.detail : status}</span>
+            {status === '失败' && <button type="button" className="secondary-button" onClick={() => setPane('activity')}>查看详情</button>}
+            {status === '已暂停' && <button type="button" className="secondary-button" disabled={!model || submitting}
+              onClick={() => {
+                setPrompt(previous => previous.trim() ? previous :
+                  '请从已保存的进度继续。先核对失败原因，调整参数或说明需要我补充的信息；不要原样重复失败操作。');
+                window.requestAnimationFrame(() => {
+                  const input = composer.current;
+                  input?.focus();
+                  if (input) input.setSelectionRange(input.value.length, input.value.length);
+                });
+              }}>准备继续</button>}
           </div>}
           {connected && status === '已中断' && <div className="alert" role="status">
             <CircleAlert size={17}/><span>任务中断</span>

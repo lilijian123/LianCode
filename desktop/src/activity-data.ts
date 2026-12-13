@@ -87,7 +87,7 @@ const permissionReasons: Record<string, string> = {
 };
 const permissionModes: Record<string, string> = {assist: '辅助模式', full: '完全访问模式'};
 const runStatuses: Record<string, string> = {
-  运行中: 'running', 等待审批: 'pending', 已完成: 'completed', 失败: 'failed', 已停止: 'cancelled', 已中断: 'cancelled',
+  运行中: 'running', 等待审批: 'pending', 已完成: 'completed', 失败: 'failed', 已停止: 'cancelled', 已中断: 'cancelled', 已暂停: 'paused', 已拒绝: 'denied',
 };
 
 function toolCalls(events: SessionEvent[]) {

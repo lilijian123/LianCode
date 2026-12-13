@@ -60,7 +60,7 @@ class GoalController:
         except Exception as error:
             state["reason"] = f"目标评估失败：{error}"
             self.save(state)
-            return GoalDecision("pause", state["reason"])
+            return GoalDecision("pause", "目标评估失败，请查看目标详情后重试。")
         state["reason"] = reason
         if ok or impossible:
             state["status"] = "completed" if ok else "impossible"
@@ -70,7 +70,7 @@ class GoalController:
         if self.blocks >= self.max_blocks:
             state["reason"] = f"已达到连续验证上限，目标保留。{reason}"
             self.save(state)
-            return GoalDecision("pause", state["reason"])
+            return GoalDecision("pause", "已达到连续验证上限，请调整目标或补充信息后继续。")
         self.save(state)
         return GoalDecision("block", reason or "目标尚未达到，请继续验证")
 

@@ -54,6 +54,17 @@ export type SessionEvent = {seq: number; kind: string; data: unknown; run?: numb
 export type SessionView = {snapshot: Snapshot; events: SessionEvent[]};
 export type SessionFrame = SessionView & {ok: true; from_seq: number};
 
+export function executionOutcome(events: SessionEvent[]): {status: string; detail?: string} {
+  const start = events.findLastIndex(event => event.kind === 'transport_submitted' || event.kind === 'run_started');
+  const outcome = events.findLast((event, index) => index > start &&
+    (event.kind === 'transport_finished' || event.kind === 'state' || event.kind === 'sidecar_work_interrupted'));
+  const state = outcome?.data as {status?: string; detail?: string} | undefined;
+  const status = state?.status ?? '就绪';
+  const detail = state?.detail ?? (events.findLast((event, index) => index > start && event.kind === 'state' &&
+    (event.data as {status?: string})?.status === status)?.data as {detail?: string} | undefined)?.detail;
+  return detail ? {status, detail} : {status};
+}
+
 export function mergeSessionFrame(previous: SessionView | null, frame: SessionFrame): SessionView {
   const cursor = previous?.snapshot.event_seq ?? 0;
   const {snapshot} = frame;

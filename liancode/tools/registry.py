@@ -1,5 +1,6 @@
 import asyncio
 import difflib
+import hashlib
 import os
 import re
 from contextlib import suppress
@@ -116,7 +117,8 @@ def _same_arguments(original, updated):
 @dataclass
 class ToolOutcome:
     output: str
-    status: Literal["completed", "failed", "denied"]
+    status: Literal["completed", "failed", "denied", "cancelled", "paused"]
+    error_digest: bytes | None = None
 
 
 class ApprovalDenied(Exception):
@@ -252,9 +254,13 @@ class Tools:
             finally:
                 self.event("tool_finished", dict(report, arguments=arguments))
         result = report["output"]
+        error_digest = None
         if len(result) > 12_000:
+            # Each truncated result gets a unique receipt link even when the underlying error repeats.
+            if return_outcome and status != "completed":
+                error_digest = hashlib.sha256(result.encode("utf-8", errors="surrogatepass")).digest()
             result = result[:9_000] + f"\n[输出过长，完整工具结果 {reference}]\n" + result[-3_000:]
-        return ToolOutcome(result, status) if return_outcome else result
+        return ToolOutcome(result, status, error_digest) if return_outcome else result
 
     async def _authorize(self, entry, arguments, actor, info):
         # Keep the approved arguments private to this invocation across the await.

@@ -6,6 +6,8 @@ import re
 def completion_title(status, elapsed):
     if status == "已完成" and elapsed >= 30:
         return "任务已完成"
+    if status == "已暂停":
+        return "任务已暂停"
     if status in ("失败", "已中断"):
         return "任务执行中断"
     return None

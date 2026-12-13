@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { buildConversation, commandHints, mergeSessionFrame } from '../src/session.ts';
+import {executionOutcome,  buildConversation, commandHints, mergeSessionFrame } from '../src/session.ts';
 
 test('keeps reused tool IDs, arguments and live output with their own turn', () => {
   const messages = [{role: 'user', content: 'first'}, {role: 'user', content: 'next'}];
@@ -135,3 +135,15 @@ test('replays streaming text and tools without duplicating saved assistant messa
     [[], [['completed', 7]]]);
 });
 
+
+test('terminal outcome preserves pause detail across transport completion and not across runs', () => {
+  const events = [
+    {seq: 1, kind: 'transport_submitted', data: {}},
+    {seq: 2, kind: 'state', data: {status:'已暂停', detail:'连续 3 次相同错误'}},
+    {seq: 3, kind: 'transport_finished', data: {status:'已暂停'}},
+  ];
+  assert.deepEqual(executionOutcome(events), {status:'已暂停', detail:'连续 3 次相同错误'});
+  assert.deepEqual(executionOutcome([...events, {seq:4,kind:'transport_submitted',data:{}}]), {status:'就绪'});
+  assert.deepEqual(executionOutcome([...events, {seq:4,kind:'transport_submitted',data:{}},
+    {seq:5,kind:'transport_finished',data:{status:'已拒绝'}}]), {status:'已拒绝'});
+});

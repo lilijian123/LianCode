@@ -58,7 +58,7 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
 /* Semantic tint pairs work with the theme's foreground contrast. */
 [data-status="completed"], [data-status="added"], [data-status="approved"] {--activity-tone: var(--success);}
 [data-status="failed"], [data-status="deleted"], [data-status="denied"] {--activity-tone: var(--alert);}
-[data-status="unreadable"], [data-status="pending"] {--activity-tone: var(--warning);}
+[data-status="unreadable"], [data-status="pending"], [data-status="paused"] {--activity-tone: var(--warning);}
 [data-status="edited"], [data-status="running"] {--activity-tone: var(--accent);}
 .activity-glyph[data-status], .activity-status[data-status] {
   color: var(--activity-tone, var(--muted));

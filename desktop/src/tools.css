@@ -22,7 +22,7 @@
 .tools-record-detail {margin: 5px 0; white-space: pre-wrap;}
 .tools-output {white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto;}
 .tools-actions, .tools-inline {display: flex; align-items: center; flex-wrap: wrap; gap: 6px;}
-.tools-inline > :is(input, .select-control, label) {flex: 1 1 125px; min-width: 0;}
+.tools-inline > :is(input, .select-control, .select-field, label) {flex: 1 1 125px; min-width: 0;}
 .tools-error {margin: 0 0 9px; color: var(--alert); overflow-wrap: anywhere;}
 @media (max-width: 580px) {
   .tools-layout {grid-template-columns: minmax(0, 1fr);}

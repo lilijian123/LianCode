@@ -6,7 +6,7 @@ from pathlib import Path
 
 from ..collaboration import Collaboration
 from ..collaboration.active import WorkStopped, current_work, record_work_text
-from ..orchestration import GoalController, Planning, WorkflowRuntime, register_planning, register_workflow
+from ..orchestration import GoalController, GoalDecision, Planning, WorkflowRuntime, register_planning, register_workflow
 from ..tools import ApprovalDenied, BUILTINS, Tools, WorkspaceReview, schema
 from ..tools.permissions import ApprovalFeedback, PermissionDenied
 from ..tools.shell import command
@@ -123,7 +123,7 @@ class Capabilities:
         content = await self.agent.loop(
             self.config, self.secret, rules, [{"role": "user", "content": prompt}],
             self.tools.schemas(allowed),
-            partial(self.tools.invoke, allowed=allowed, actor=f"workflow/{label}"),
+            partial(self.tools.invoke, allowed=allowed, actor=f"workflow/{label}", return_outcome=True),
             self.event, lambda *_: None, lambda _: None,
         )
         return self.output(content, schema_value)
@@ -213,7 +213,8 @@ class Capabilities:
                 self.config, self.secret, f"队友 {name}。工作目录 {root}。结束前必须用 team_finish 报告真实结果。",
                 [{"role": "user", "content": request}], worker.schemas(allowed),
                 lambda tool, args, call_id=None: worker.invoke(tool, args, allowed, call_id,
-                                                               actor=f"team/{name}" if journal else "agent"),
+                                                               actor=f"team/{name}" if journal else "agent",
+                                                               return_outcome=call_id is not None),
                 event, record_work_text, save, **({"journal": journal} if journal else {}),
             )
         finally:
@@ -372,9 +373,9 @@ class Capabilities:
         await self.wait_background()
         notes = "\n".join(filter(None, (self.drain(), await self.advance_teams())))
         if notes:
-            return "后台或团队工作已返回，请结合实际记录继续。\n" + notes
+            return GoalDecision("block", "后台或团队工作已返回，请结合实际记录继续。\n" + notes)
         if self.collaboration.team.pending_requests():
-            return ""
+            return GoalDecision("allow")
 
         async def evaluate(condition, messages):
             prompt = "作为独立评估器，根据工作记录判断完成条件。缺少证据时应返回未完成。\n"
@@ -385,7 +386,9 @@ class Capabilities:
             return await self.model(prompt, schema_value, "goal-evaluator")
 
         decision = await self.goal.after_turn(history, evaluate)
-        return f"目标校验未通过，请继续完成当前目标。\n{decision.reason}" if decision.action == "block" else ""
+        if decision.action == "block":
+            return GoalDecision("block", f"目标校验未通过，请继续完成当前目标。\n{decision.reason}")
+        return decision
 
     async def wait_background(self):
         workers = tuple(self.collaboration.jobs.workers.values())
