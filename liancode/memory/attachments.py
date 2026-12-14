@@ -8,6 +8,7 @@ from itertools import islice
 from pathlib import Path
 
 from ..tools.git import inspect_git
+from ..tools.office import OFFICE_SUFFIXES, office_path, office_text
 from ..tools.workspace import EXCLUDED, source_files
 from .context import excerpt
 
@@ -87,6 +88,8 @@ def context_choices(project, query, *, selected_task):
 
 
 def _read_reference(project, kind, name):
+    if kind == "file" and Path(name).suffix.lower() in OFFICE_SUFFIXES:
+        return office_text(office_path(project, name))
     path = (project / name).resolve()
     if (not path.is_relative_to(project) or path != project / name
             or any(part in EXCLUDED | {".harness"} for part in Path(name).parts)):

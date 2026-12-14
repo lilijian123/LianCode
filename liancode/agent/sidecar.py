@@ -131,6 +131,10 @@ async def _serve(store, token, port, model, desktop=False, notice_floor=None):
 
 
 def main():
+    # Windows may pipe the packaged CLI's Chinese help to a legacy code page.
+    for output in (sys.stdout, sys.stderr):
+        if hasattr(output, "reconfigure"):
+            output.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="LianCode 本机会话服务")
     parser.add_argument("--store", required=True, type=Path, help="LianCode 的 SQLite 数据库")
     parser.add_argument("--port", type=int, default=0, help="回环端口，默认由系统分配")

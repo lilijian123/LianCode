@@ -434,6 +434,7 @@ p, h1, h2 {margin: 0;}
 .approval-target {display: flex; align-items: baseline; gap: 6px; color: var(--muted); overflow-wrap: anywhere;}
 .approval-target svg {flex: none; align-self: center;}
 .approval-preview-lines {max-height: 130px; overflow: auto; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--bg-raised); padding: 5px 8px; font-family: ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere;}
+.approval-preview-lines.office-outline {font-family: inherit; line-height: 1.6;}
 .approval-preview-lines .addition {color: var(--success);}
 .approval-preview-lines .deletion {color: var(--alert);}
 .approval-preview-lines .hunk {color: var(--muted);}
@@ -470,6 +471,18 @@ p, h1, h2 {margin: 0;}
 .file-tree-row :is([data-git="A"], [data-git="U"]) {color: var(--success);}
 .file-tree-row [data-git="D"] {color: var(--alert);}
 .file-tree-row .agent-file {color: var(--accent); background: var(--bg-active); border-radius: 4px;}
+.office-artifacts {display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0;}
+.office-artifacts button {
+  display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%;
+  color: var(--text); background: var(--bg-surface); border: 1px solid var(--border-subtle);
+  text-align: left; border-radius: 9px; padding: 10px 12px;
+}
+.office-artifacts button:hover {border-color: var(--accent); background: var(--bg-hover);}
+.office-artifacts button:focus-visible {outline: 2px solid var(--accent);}
+.office-artifacts svg, .office-artifacts small {color: var(--accent); flex: none;}
+.office-artifacts span {font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;}
+.office-location {display: block; color: var(--muted); overflow-wrap: anywhere; user-select: text;}
+.project-file-modal pre.office-preview {font-family: inherit; line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere;}
 .file-preview-actions {display: flex; flex-wrap: wrap; gap: 7px;}
 .file-preview-line {display: block; min-width: max-content; padding: 0 5px;}
 .file-line-number {display: inline-block; width: 4ch; margin-right: 1ch; text-align: right; color: var(--muted); user-select: none;}

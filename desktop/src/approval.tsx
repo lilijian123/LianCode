@@ -17,7 +17,9 @@ function ApprovalPreview({approval}: {approval: Approval}) {
     {(preview?.target || target) && <div className="approval-target">
       <FolderOpen size={14}/>{preview?.kind === 'command' && <b>工作目录</b>}<code>{preview?.target || target}</code>
     </div>}
-    {preview?.kind === 'command' ? <>
+    {preview?.kind === 'office' ?
+      <div className="approval-preview-lines office-outline" aria-label="办公文件内容预览" tabIndex={0}>{preview.content}</div>
+    : preview?.kind === 'command' ? <>
       <pre className="approval-command" aria-label="完整命令"><code>{preview.command}</code></pre>
       <p className="approval-risk"><ShieldAlert size={15}/>{preview.risk}</p>
       {preview.detail && <Help label="风险依据"><pre>{preview.detail}</pre></Help>}

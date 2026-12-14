@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { toolStatus } from './panels';
 import { ToolCallCard } from './activity';
+import {fileWriteTools} from './activity-data';
 import {SelectMenu} from './overlays';
 import {EditAction, Help, SearchToggle} from './compact-controls';
 import type { SessionEvent } from './session';
@@ -79,7 +80,12 @@ export function ToolsPanel({view, project, task, model, active, events, request,
   function selectTool(row: Tool) {
     if (row.name === selected) return;
     setSelected(row.name);
-    setArgs(JSON.stringify(Object.fromEntries((row.parameters.required ?? []).map(key => [key, ''])), null, 2));
+    const sample = row.name === 'create_docx'
+      ? {path: '报告.docx', title: '报告', sections: [{heading: '本周进展', paragraphs: ['在这里填写正文。']}]}
+      : row.name === 'create_pptx'
+      ? {path: '简报.pptx', title: '简报', slides: [{title: '本周进展', bullets: ['在这里填写要点。']}]}
+      : Object.fromEntries((row.parameters.required ?? []).map(key => [key, '']));
+    setArgs(JSON.stringify(sample, null, 2));
   }
 
   async function run(action: () => Promise<unknown>, refresh = false) {
@@ -157,7 +163,7 @@ export function ToolsPanel({view, project, task, model, active, events, request,
             disabled={!project || working} onChange={permission => void updateTool({permission})}
             options={[{value: '', label: '默认'}, {value: remote ? 'allow' : 'ask',
               label: remote ? '允许并每次询问' : '每次询问'},
-              ...(['write_file', 'edit_file'].includes(tool.name) ? [{value: 'assist', label: '自动批准工作区内修改'}] : []),
+              ...(fileWriteTools.includes(tool.name) ? [{value: 'assist', label: '自动批准工作区内修改'}] : []),
               {value: 'deny', label: '拒绝'}]}/></div>
           <details className="detail"><summary>参数定义</summary><pre className="tools-output">{JSON.stringify(tool.parameters, null, 2)}</pre></details>
           <EditAction label="调用工具">

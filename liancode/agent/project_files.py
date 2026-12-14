@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..tools.office import OFFICE_SUFFIXES, office_path, office_text
 from ..tools.workspace import EXCLUDED, source_files
 
 FILE_OPERATIONS = {"project_files", "project_file", "project_file_open"}
@@ -47,6 +48,12 @@ def _statuses(project, path="."):
 
 
 def _open_editor(path, editor):
+    if editor == "default" and path.suffix.lower() in OFFICE_SUFFIXES:
+        if os.name == "nt":
+            os.startfile(path, "open")
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(path)], stdin=subprocess.DEVNULL)
+        return
     if editor == "code":
         if sys.platform == "darwin":
             subprocess.run(["open", "-a", "Visual Studio Code", str(path)], check=True, capture_output=True)
@@ -88,7 +95,8 @@ def project_file_request(project, operation, request):
         name = request.get("path")
         if not isinstance(name, str) or not name or Path(name).anchor or ".." in Path(name).parts:
             raise ValueError("请选择项目内的相对文件路径")
-        path = (project / name).resolve()
+        office = Path(name).suffix.lower() in OFFICE_SUFFIXES
+        path = office_path(project, name) if office else (project / name).resolve()
         if not path.is_relative_to(project) or set(path.relative_to(project).parts) & (EXCLUDED | {".harness"}):
             raise ValueError("文件超出项目范围")
         name = path.relative_to(project).as_posix()
@@ -98,6 +106,11 @@ def project_file_request(project, operation, request):
                 raise ValueError("工作区文件不存在或编辑器无效")
             _open_editor(path, editor)
             return {"ok": True}
+
+        if office:
+            content = office_text(path)
+            return {"ok": True, "path": name, "content": content[:PREVIEW_LIMIT], "truncated": len(content) > PREVIEW_LIMIT,
+                    "office": {"format": path.suffix[1:].lower(), "size": path.stat().st_size, "location": str(path)}}
 
         status = _statuses(project, name).get(name)
         deleted = status == "D"

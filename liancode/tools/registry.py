@@ -8,7 +8,9 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from functools import partial
+from io import StringIO
 from itertools import islice
+from pathlib import PureWindowsPath
 from threading import Event
 from time import monotonic
 from typing import Awaitable, Callable, Literal
@@ -20,6 +22,7 @@ from ..memory.project import MEMORY_KINDS, prepare_project_memory, save_project_
 from .classifier import classify_action
 from .coding import detect_tests, fetch_url, web_search
 from .git import GIT_TOOLS, inspect_git
+from .office import OFFICE_SUFFIXES, OFFICE_TOOLS, create_office, office_amount, office_outline, office_path, office_text
 from .permissions import (
     ApprovalChoice, ApprovalFeedback, ApprovalPrompt, PermissionDenied, PermissionMode, PermissionPolicy,
     PermissionRule, ReusableApprovalPrompt,
@@ -34,7 +37,7 @@ BUILTINS = {
     "find_files": ("按 glob 查找项目文件", {"path": "目录相对路径", "pattern": "glob，例如 **/*.py"}, False),
     "search": ("在目录下查找包含关键词的行", {"path": "目录相对路径", "query": "搜索词",
                                            "pattern": {"type": "string", "default": "*"}}, False),
-    "read_file": ("分页读取 UTF-8 文件，输出含行号和续读位置", {
+    "read_file": ("分页读取 UTF-8 文件或 .docx/.pptx 正文，输出含行号和续读位置", {
         "path": "文件相对路径", "start_line": {"type": "integer", "minimum": 1, "default": 1},
         "max_lines": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200},
     }, False),
@@ -58,6 +61,7 @@ BUILTINS = {
     }, True),
     "search_memory": ("在当前项目的长期记忆中检索约定与经验", {"query": "搜索词"}, False),
     **GIT_TOOLS,
+    **OFFICE_TOOLS,
 }
 
 BUILTIN_ACTIONS = {
@@ -74,7 +78,10 @@ BUILTIN_ACTIONS = {
     "suggest_memory": "write",
     "search_memory": "read",
     **dict.fromkeys(GIT_TOOLS, "read"),
+    **dict.fromkeys(OFFICE_TOOLS, "write"),
 }
+
+FILE_WRITES = frozenset({"edit_file", "write_file", *OFFICE_TOOLS})
 
 ASSIST_EXCLUDED_PATHS = EXCLUDED | {".harness", ".liancode"}
 
@@ -270,16 +277,21 @@ class Tools:
         permission = dict(info, actor=actor, action=entry.action, classification=classification,
                           decision="blocked", reason="invalid_resource")
         try:
-            path = None if entry.action == "remote" else (
-                self.path(arguments["path"]) if "path" in arguments else self.project
-            )
             builtin = self._builtins.get(name) is entry
+            if builtin and name in OFFICE_TOOLS:
+                path = office_path(self.project, arguments["path"], create=name)
+            elif builtin and name == "read_file" and PureWindowsPath(arguments["path"]).suffix.lower() in OFFICE_SUFFIXES:
+                path = office_path(self.project, arguments["path"])
+            elif entry.action == "remote":
+                path = None
+            else:
+                path = self.path(arguments["path"]) if "path" in arguments else self.project
             grants = ()
             if builtin or (name == "todo_write" and entry.source == "任务规划"):
                 grants = (PermissionRule("allow", tool=name, action=entry.action, resource=self.project),)
             scope = None
             tests = builtin and name == "run_tests"
-            file_approval = builtin and name in ("edit_file", "write_file") and classification == "require-approval"
+            file_approval = builtin and name in FILE_WRITES and classification == "require-approval"
             if file_approval:
                 permission["resource"] = str(path.relative_to(self.project))
                 scope = (actor, name, classification, str(path))
@@ -374,6 +386,9 @@ class Tools:
                                       resource=relative.as_posix() if relative is not None else None)
                     return run
 
+            # A create-only file has no second write to the same path worth pre-authorizing.
+            if name in OFFICE_TOOLS:
+                scope = None
             if scope is not None:
                 if scope in self._request_approvals:
                     permission.update(reason="request_approval", approval="reused")
@@ -433,6 +448,12 @@ class Tools:
         elif name == "suggest_memory":
             record = prepare_project_memory(arguments["kind"], arguments["title"], arguments["text"])
             target += f"\n[{record['kind']}] {record['title']}\n{record['body']}"
+        elif name in OFFICE_TOOLS:
+            content = office_outline(name, arguments)
+            format_name = "Word 文档" if name == "create_docx" else "PowerPoint 演示文稿"
+            title = f"新建 {format_name} · {office_amount(name, arguments)}"
+            metadata = {"kind": "office", "target": target, "content": content}
+            target += f"\n{content}"
         elif name == "write_file":
             with suppress(FileNotFoundError):
                 with path.open("rb") as source:
@@ -444,7 +465,9 @@ class Tools:
             target += f"\n写入 {len(arguments['text'])} 字符\n{lines}"
 
         async def run():
-            if self.before_change and name in ("edit_file", "write_file", "run_command"):
+            if name in OFFICE_TOOLS:
+                office_path(self.project, arguments["path"], create=name)
+            if self.before_change and (name in FILE_WRITES or name == "run_command"):
                 await self.before_change(None if name == "run_command" else path)
             if name == "edit_file":
                 if path.read_bytes() != original:
@@ -468,6 +491,8 @@ class Tools:
         return ApprovalPrompt(f"{title}\n{target}", metadata), run
 
     async def execute(self, name, path, arguments, *, output_chunk=None):
+        if name in OFFICE_TOOLS:
+            return await create_office(self.project, name, arguments)
         if name in GIT_TOOLS:
             output, success = await inspect_git(self.project, path, name, arguments)
             return ToolOutcome(output, "completed" if success else "failed")
@@ -479,7 +504,11 @@ class Tools:
             start, count = arguments["start_line"], arguments["max_lines"]
             lines = []
             characters = 0
-            with path.open(encoding="utf-8") as source:
+            if path.suffix.lower() in OFFICE_SUFFIXES:
+                source = StringIO(await asyncio.to_thread(office_text, path))
+            else:
+                source = path.open(encoding="utf-8")
+            with source:
                 for index, line in enumerate(islice(source, start - 1, start + count), start):
                     display = f"{index}: {line.rstrip(chr(10))[:4000]}"
                     if len(line) > 4000:

@@ -477,6 +477,40 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.request("project_file", project=project, path="../outside.txt"))["ok"])
         self.assertFalse((await self.request("project_files", project=str(self.workspace)))["ok"])
 
+    async def test_free_chat_office_receipts_preview_only_in_their_own_workspace(self):
+        task = (await self.request("new_task", project="@free", title="材料"))["task"]["id"]
+        other = (await self.request("new_task", project="@free", title="其他"))["task"]["id"]
+        config = {"name": "fixture", "endpoint": "http://127.0.0.1:1/v1", "model": "fixture"}
+        self.assertTrue((await self.request("save_model", config=config))["ok"])
+        samples = (
+            ("create_docx", {"path": "输出/汇报.docx", "title": "周报", "sections": [
+                {"heading": "进展", "paragraphs": ["整理了四份记录"]}]}),
+            ("create_pptx", {"path": "输出/汇报.pptx", "title": "周报", "slides": [
+                {"title": "进展", "bullets": ["整理了四份记录"]}]}),
+        )
+        for name, args in samples:
+            call = {"task": task, "request_id": name, "model": "fixture", "prompt": "制作周报",
+                    "direct": {"name": name, "arguments": args}}
+            self.assertTrue((await self.request("submit", **call))["ok"])
+            async with asyncio.timeout(12):
+                while not (approval := (await self.request("snapshot", task=task))["approval"]):
+                    await asyncio.sleep(0.03)
+                self.assertEqual(approval["preview"]["kind"], "office")
+                self.assertIn("整理了四份记录", approval["preview"]["content"])
+                self.assertFalse(approval.get("can_reuse"))
+                await self.request("approve", task=task, approval_id=approval["approval_id"], allow=True)
+                while (await self.request("snapshot", task=task))["active"]:
+                    await asyncio.sleep(0.03)
+            result = await self.request("project_file", project="@free", task=task, path=args["path"])
+            self.assertTrue(result["ok"], result)
+            self.assertIn("整理了四份记录", result["content"])
+            self.assertEqual(result["office"]["format"], args["path"].split(".")[-1])
+            for owner in (other, None):
+                self.assertFalse((await self.request("project_file", project="@free",
+                                                     task=owner, path=args["path"]))["ok"])
+        self.assertFalse((await self.request("project_file_open", project="@free", task=task,
+                                             path="../unrelated.txt", editor="default"))["ok"])
+
     async def test_direct_tool_uses_normal_approval_and_binds_the_receipt(self):
         await self.request("add_project", path=str(self.project))
         task = (await self.request("new_task", project=str(self.project), title="调用工具"))["task"]["id"]

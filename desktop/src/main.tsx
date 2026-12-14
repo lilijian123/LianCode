@@ -22,7 +22,7 @@ import { ConfirmDialog, DropdownMenu, InfoPopover, MenuItems, Popover, SelectMen
 import type { Anchor } from './overlay-data';
 import { CommandPalette } from './command-palette';
 import type { Command } from './command-palette';
-import { FilePreviewDialog, ProjectFiles, roundChanges } from './project-files';
+import { FilePreviewDialog, OfficeArtifacts, ProjectFiles, roundChanges } from './project-files';
 import type { FilePreview } from './project-files';
 import { historyStep } from './workbench-shortcuts';
 import { ApprovalCard } from './approval';
@@ -37,7 +37,7 @@ import type { Attachment, Mention, Reference } from './composer-context';
 import { WorkspaceEditor } from './workspace-editor';
 import { FREE_PROJECT, WorkspaceTree } from './workspace-tree';
 import { LiveToolPanel, TurnTools } from './activity';
-import { toolActivitySummary } from './activity-data';
+import { fileWriteTools, toolActivitySummary } from './activity-data';
 import { ExtensionsPanel, MemoryPanel } from './extensions';
 import { ToolsPanel } from './tools';
 import { ThemeProvider, useTheme } from './theme';
@@ -314,7 +314,7 @@ function App() {
   const events = currentSession?.events ?? noEvents;
   const changes = useMemo(() => roundChanges(events), [events]);
   const fileRevision = events.findLast(event => event.kind === 'review' || event.kind === 'rollback_applied'
-    || event.kind === 'tool_finished' && ['write_file', 'edit_file'].includes((event.data as {name: string}).name))?.seq ?? 0;
+    || event.kind === 'tool_finished' && fileWriteTools.includes((event.data as {name: string}).name))?.seq ?? 0;
   const latestRunEvent = events.findLast(event => event.kind === 'run_started');
   const latestRun = latestRunEvent?.data as {connection?: string} | undefined;
   const modelGroups = useMemo(() => workspace ? modelPickerGroups(workspace) : [], [workspace]);
@@ -864,8 +864,8 @@ function App() {
   async function openProjectFile(path: string) {
     if (!project || project === FREE_PROJECT && task === null) return;
     try {
-      const file = await request<FilePreview>(project === FREE_PROJECT
-        ? {op: 'read_project_file', task, path} : {op: 'project_file', project, path});
+      const file = await request<FilePreview>(project === FREE_PROJECT && !/\.(docx|pptx)$/i.test(path)
+        ? {op: 'read_project_file', task, path} : {op: 'project_file', project, task, path});
       if (watchingProject.current === project && watching.current === task) setOpenedFile(file);
     } catch (error) {
       if (watchingProject.current !== project || watching.current !== task) return;
@@ -1185,6 +1185,7 @@ function App() {
                   <pre>{turn.thinking}</pre>
                 </details>}
                 {turn.tools.length > 0 && <TurnTools tools={turn.tools}/>}
+                {!turn.reverted && turn.tools.length > 0 && <OfficeArtifacts tools={turn.tools} open={path => void openProjectFile(path)}/>}
                 {turn.answer && <div className="markdown">
                   <ReactMarkdown remarkPlugins={[remarkGfm, codeReferences]} skipHtml disallowedElements={['img']}
                     components={{
@@ -1513,8 +1514,8 @@ function App() {
       </footer>
     </form></div>}
     {openedFile && <FilePreviewDialog key={openedFile.path} file={openedFile} agent={changes.get(openedFile.path)}
-      close={() => setOpenedFile(null)} open={project === FREE_PROJECT ? undefined : async editor => {
-        await request({op: 'project_file_open', project, path: openedFile.path, editor});
+      close={() => setOpenedFile(null)} open={project === FREE_PROJECT && !openedFile.office ? undefined : async editor => {
+        await request({op: 'project_file_open', project, task, path: openedFile.path, editor});
       }}/>}
     {undo && <div className="modal-backdrop"><section className="modal" role="dialog" aria-modal="true" aria-labelledby="rollback-title">
       <header className="modal-header"><h2 id="rollback-title">回滚此轮</h2>

@@ -1,8 +1,8 @@
 import {DropdownMenu} from './overlays';
 import {useEffect, useMemo, useState} from 'react';
-import {ChevronDown, ChevronRight, File, Folder, RefreshCw, X} from 'lucide-react';
-import {parseReview} from './activity-data';
-import type {FileChange} from './activity-data';
+import {ChevronDown, ChevronRight, File, FileText, Folder, Presentation, RefreshCw, X} from 'lucide-react';
+import {fileWriteTools, officeArtifacts, parseReview} from './activity-data';
+import type {FileChange, ToolCall} from './activity-data';
 import type {WorkbenchRequest} from './onboarding';
 import type {SessionEvent} from './session';
 
@@ -10,7 +10,18 @@ type GitStatus = 'M' | 'A' | 'D' | 'U';
 type FileEntry = {path: string; status: GitStatus | null};
 type Directory = {dirs: Map<string, Directory>; files: FileEntry[]};
 export type FilePreview = {path: string; content: string; truncated: boolean; deleted?: boolean;
-  changed?: [number, number][]; diff?: string};
+  changed?: [number, number][]; diff?: string; office?: {format: 'docx' | 'pptx'; size: number; location: string}};
+
+export function OfficeArtifacts({tools, open}: {tools: ToolCall[]; open: (path: string) => void}) {
+  const files = officeArtifacts(tools);
+  if (!files.length) return null;
+  return <div className="office-artifacts" aria-label="生成的办公文件">
+    {files.map(({path, format}) => <button key={path} type="button" title={path} onClick={() => open(path)}>
+      {format === 'Word' ? <FileText size={18}/> : <Presentation size={18}/>}
+      <span>{path}</span><small>预览</small>
+    </button>)}
+  </div>;
+}
 
 const gitStatus = {M: '已修改', A: '已暂存新增', D: '已删除', U: '未跟踪'};
 
@@ -24,7 +35,7 @@ export function roundChanges(events: SessionEvent[]) {
   for (const event of events) {
     if (event.seq <= run.seq || event.kind !== 'tool_finished') continue;
     const call = event.data as {name: string; status: string; arguments?: {path?: string}};
-    if (call.status === 'completed' && ['write_file', 'edit_file'].includes(call.name) && typeof call.arguments?.path === 'string') {
+    if (call.status === 'completed' && fileWriteTools.includes(call.name) && typeof call.arguments?.path === 'string') {
       changes.set(call.arguments.path.replaceAll('\\', '/').replace(/^\.\//, ''), null);
     }
   }
@@ -104,6 +115,18 @@ export function FilePreviewDialog({file, agent, open, close}: {file: FilePreview
   open?: (editor: 'code' | 'default') => Promise<void>; close: () => void}) {
   const [error, setError] = useState('');
   const [showDiff, setShowDiff] = useState(false);
+  const [copied, setCopied] = useState('');
+  async function copyLocation() {
+    if (!file.office) return;
+    setError('');
+    try {
+      await navigator.clipboard.writeText(file.office.location);
+      setCopied(file.office.location);
+    } catch {
+      setCopied('');
+      setError('无法使用剪贴板，请选中下方路径手动复制。');
+    }
+  }
   const agentLines = new Set(agent?.lines.filter(line => line.kind === 'addition').map(line => line.newLine));
   return <div className="modal-backdrop"><section className="modal project-file-modal" role="dialog"
     aria-modal="true" aria-labelledby="project-file-title">
@@ -113,17 +136,30 @@ export function FilePreviewDialog({file, agent, open, close}: {file: FilePreview
     <div className="file-preview-actions">
       {file.deleted && <small title="显示删除前内容">已删除</small>}
       {file.truncated && <small title="仅显示文件开头 60,000 个字符">已截断</small>}
-      {!file.deleted && open && <DropdownMenu label="打开方式" trigger="打开方式"
+      {file.office && <>
+        <small>{file.office.format === 'docx' ? 'Word 文档' : 'PowerPoint 演示文稿'} · {Math.ceil(file.office.size / 1024)} KB · 正文预览</small>
+        {open && <button type="button" className="primary-button" onClick={() => {
+          setError('');
+          void open('default').catch(error => setError(error instanceof Error ? error.message : String(error)));
+        }}>用默认应用打开</button>}
+        <button type="button" className="secondary-button" onClick={() => void copyLocation()}>
+          {copied === file.office.location ? '路径已复制' : '复制路径'}
+        </button>
+      </>}
+      {!file.office && !file.deleted && open && <DropdownMenu label="打开方式" trigger="打开方式"
         items={([['code', '在 VS Code 中打开'], ['default', '在默认编辑器中打开']] as const).map(([editor, label]) =>
           ({value: editor, label, icon: <File size={15}/>, run: () => {
             setError('');
             void open(editor).catch(error => setError(error instanceof Error ? error.message : String(error)));
           }}))}/>}
-      {(file.diff || agent?.lines.length) ? <button type="button" className="secondary-button" aria-pressed={showDiff}
+      {!file.office && (file.diff || agent?.lines.length) ? <button type="button" className="secondary-button" aria-pressed={showDiff}
         onClick={() => setShowDiff(value => !value)}>{showDiff ? '代码' : '差异'}</button> : null}
     </div>
     {error && <p className="feedback" role="alert">{error}</p>}
-    {showDiff ? <pre tabIndex={0} aria-label="文件差异">{(file.diff ? file.diff.trimEnd().split('\n') :
+    {file.office ? <>
+      <small className="office-location" title="文件路径">{file.office.location}</small>
+      <pre className="office-preview" aria-label="办公文件正文" tabIndex={0}>{file.content || '没有可预览的正文'}</pre>
+    </> : showDiff ? <pre tabIndex={0} aria-label="文件差异">{(file.diff ? file.diff.trimEnd().split('\n') :
       agent?.lines.map(line => (line.kind === 'addition' ? '+' : line.kind === 'deletion' ? '-' : '') + line.text))
       ?.map((line, i) => <span className="file-preview-line" key={i}
         data-change={line.startsWith('+') ? 'added' : line.startsWith('-') ? 'deleted' : undefined}>{line}{'\n'}</span>)}</pre>

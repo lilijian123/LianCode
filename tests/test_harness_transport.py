@@ -208,6 +208,16 @@ class LocalSessionServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.request(authorized, "events", task=self.task + 1),
                          {"ok": False, "error": "task_not_found"})
 
+    async def test_sidecar_help_on_legacy_windows_output_encoding(self):
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "liancode.agent.sidecar", "--help",
+            env=dict(os.environ, PYTHONIOENCODING="cp1252"),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), 15)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("本机会话服务", out.decode("utf-8"))
+
     async def test_sidecar_command_runs_agent_on_existing_task_and_bridges_approval(self):
         async def model(reader, writer):
             headers = await reader.readuntil(b"\r\n\r\n")

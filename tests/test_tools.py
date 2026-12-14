@@ -137,6 +137,7 @@ class ToolTest(unittest.IsolatedAsyncioTestCase):
             "edit_file": "write", "write_file": "write", "run_command": "command",
             "run_tests": "command", "web_search": "read", "fetch_url": "read", "diff_preview": "read",
             "suggest_memory": "write", "search_memory": "read",
+            "create_docx": "write", "create_pptx": "write",
             "git_status": "read", "git_diff": "read", "git_log": "read",
         }
         self.assertEqual({getattr(entry, "name", None): getattr(entry, "action", None)

@@ -8,6 +8,7 @@ from ..extensions.skills import Skills
 from ..memory.maintenance import register_memory_tools
 from ..orchestration.planning import STATES
 from ..tools import Tools, schema
+from ..tools.registry import FILE_WRITES
 from .capabilities import Capabilities
 from .runtime import Agent
 
@@ -87,7 +88,7 @@ def desktop_tools_operation(store, operation, request, *, providers=None):
         else:
             permission = request.get("permission")
             ask = "allow" if entry.source.startswith("MCP/") else "ask"
-            options = ("", ask, "deny", "assist") if name in ("write_file", "edit_file") else ("", ask, "deny")
+            options = ("", ask, "deny", "assist") if name in FILE_WRITES else ("", ask, "deny")
             if not project or permission not in options:
                 raise ValueError("项目工具权限无效")
             if permission:

@@ -2,6 +2,23 @@ import type { SessionEvent } from './session';
 
 export type ToolCall = {name: string; status: string; source?: string; duration?: number; output?: string;
   arguments?: Record<string, unknown>; stream?: string};
+export const fileWriteTools = ['write_file', 'edit_file', 'create_docx', 'create_pptx'];
+
+export function officeArtifacts(calls: ToolCall[]) {
+  const files = new Map<string, {path: string; format: string}>();
+  for (const call of calls) {
+    if (call.source !== '内置' || call.status !== 'completed') continue;
+    const raw = call.arguments?.path;
+    if (typeof raw !== 'string') continue;
+    const path = raw.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (!path || path.startsWith('/') || path.includes(':') || path.split('/').includes('..')) continue;
+    const format = call.name === 'create_docx' && /\.docx$/i.test(path) ? 'Word'
+      : call.name === 'create_pptx' && /\.pptx$/i.test(path) ? 'PowerPoint' : undefined;
+    if (format) files.set(path, {path, format});
+  }
+  return [...files.values()];
+}
+
 type RecordedCall = ToolCall & {id: string | number; start: number; report: number};
 type FileStatus = 'added' | 'edited' | 'deleted' | 'unreadable';
 type DiffKind = 'hunk' | 'context' | 'addition' | 'deletion' | 'note';
@@ -128,7 +145,9 @@ export function toolActivitySummary(events: SessionEvent[]) {
     return /(?:^|\s)(?:pytest|vitest|jest|ctest|unittest|test|go test)(?:\s|$)/.test(command) ? '运行测试' : '执行命令';
   }
   if (tool.name === 'list_files') return '读取目录';
-  if (tool.name === 'write_file' || tool.name === 'edit_file') return '修改文件';
+  if (tool.name === 'create_docx') return '撰写 Word 文档';
+  if (tool.name === 'create_pptx') return '制作演示文稿';
+  if (fileWriteTools.includes(tool.name)) return '修改文件';
   return `调用 ${tool.name}`;
 }
 

@@ -4,6 +4,7 @@ import {getVersion} from '@tauri-apps/api/app';
 import {invoke} from '@tauri-apps/api/core';
 import {ArrowLeft, Boxes, Brain, Check, Database, Search, Settings, ShieldCheck, SlidersHorizontal} from 'lucide-react';
 import {SelectMenu} from './overlays';
+import {fileWriteTools} from './activity-data';
 import {ThemeSettings} from './theme';
 import {WorkbenchPreferences} from './workbench-preferences';
 import type {WorkbenchRequest} from './onboarding';
@@ -131,11 +132,11 @@ export function SettingsPage({section, navigate, close, values, save, saved, onS
     safety: [
       row('文件审批', '规则按当前项目生效，默认跟随权限档位', <button className="secondary-button"
         disabled={!project} onClick={openTools}>浏览工具</button>, '自动批准 写入 编辑'),
-      ...policies.filter(tool => ['write_file', 'edit_file', 'run_command', 'run_tests'].includes(tool.name)
+      ...policies.filter(tool => fileWriteTools.includes(tool.name) || ['run_command', 'run_tests'].includes(tool.name)
         || tool.source.startsWith('MCP/')).map(tool => {
         const external = tool.source.startsWith('MCP/');
         const options = [{value: '', label: '默认'}, {value: external ? 'allow' : 'ask', label: '每次询问'},
-          ...(['write_file', 'edit_file'].includes(tool.name) ? [{value: 'assist', label: '自动批准工作区内修改'}] : []),
+          ...(fileWriteTools.includes(tool.name) ? [{value: 'assist', label: '自动批准工作区内修改'}] : []),
           {value: 'deny', label: '拒绝'}, {value: 'disabled', label: '全局禁用'}];
         return row(tool.name, `${tool.source} · 当前项目规则`, <SelectMenu label={tool.name}
           value={tool.enabled ? tool.permission : 'disabled'} options={options} disabled={working}

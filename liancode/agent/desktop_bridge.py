@@ -16,6 +16,7 @@ import keyring
 
 from ..tools.permissions import PermissionMode
 from ..tools.checkpoint import rollback
+from ..tools.office import OFFICE_SUFFIXES
 from .project_files import FILE_OPERATIONS, project_file_request
 from ..memory.attachments import context_choices, validate_attachments
 from ..collaboration.active import ActiveWork
@@ -260,7 +261,16 @@ class DesktopSessionServer(LocalSessionServer):
             return await preferences(self.store, self._client, operation, request)
         if operation in FILE_OPERATIONS:
             project = request.get("project")
-            if not isinstance(project, str) or project not in self.workspace.snapshot()["projects"]:
+            if project == FREE_PROJECT:
+                path = request.get("path")
+                if (type(task) is not int or not (details := self.store.task_details(task))
+                        or not self.workspace.context(details["project"], task)["free_conversation"]
+                        or not isinstance(path, str) or Path(path).suffix.lower() not in OFFICE_SUFFIXES
+                        or operation == "project_files"
+                        or operation == "project_file_open" and request.get("editor") != "default"):
+                    return {"ok": False, "error": "invalid_request"}
+                project = details["project"]
+            elif not isinstance(project, str) or project not in self.workspace.snapshot()["projects"]:
                 return {"ok": False, "error": "project_not_found"}
             return await asyncio.to_thread(project_file_request, Path(project).resolve(), operation, request)
         if operation == "snapshot":

@@ -42,6 +42,7 @@ type ProviderCatalogModel = {
 type ProviderModelGroup = {provider_id: string; provider_name: string; models: ProviderCatalogModel[]};
 export type Approval = {approval_id: string; description: string; can_reuse?: boolean; reuse_label?: string;
   preview?: {kind: 'diff'; target: string; diff: string}
+    | {kind: 'office'; target: string; content: string}
     | {kind: 'command'; target: string; command: string; risk: string; detail?: string}};
 type Message = {role: string; content?: string | null; origin?: string; thinking?: {text?: string; elapsed_ms?: number}};
 export type SessionInput = {id: string; kind: 'queue' | 'steer'; prompt: string};
@@ -95,7 +96,7 @@ export function commandHints(extensions: CommandExtensions, query: string) {
 }
 type Tool = ToolCall & {id: string | number};
 type Turn = {prompt: string; answer: string; tools: Tool[]; live: string; direct?: boolean; model?: string;
-  checkpoint?: number; fallback?: boolean; connection?: string; userId?: number; replyId?: number; steering?: string[];
+  checkpoint?: number; reverted?: boolean; fallback?: boolean; connection?: string; userId?: number; replyId?: number; steering?: string[];
   thinking?: string; thinkingMs?: number; thinkingLive?: boolean};
 export type RollbackFile = {path: string; change: '新增' | '修改' | '删除'; conflict: boolean};
 
@@ -129,7 +130,8 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
   let pendingRun = false;
   const calls = new Map<string, Tool>();
   const runTurns = new Map<number, number>();
-  const rolledBack = new Set<number>();
+  const unavailableCheckpoints = new Set<number>();
+  const revertedRuns = new Set<number>();
   const reasoning = new Map<Turn, {text: string; complete: number; current: number; running: boolean}>();
   for (const event of events) {
     if (event.kind === 'run_user_message') {
@@ -137,7 +139,11 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
       const turn = userTurns.get(reference.message);
       if (turn !== undefined) runTurns.set(reference.run, turn);
     }
-    if (event.kind === 'rollback_applied' || event.kind === 'round_checkpoint_expired') rolledBack.add((event.data as {run: number}).run);
+    if (event.kind === 'rollback_applied' || event.kind === 'round_checkpoint_expired') {
+      const {run} = event.data as {run: number};
+      unavailableCheckpoints.add(run);
+      if (event.kind === 'rollback_applied') revertedRuns.add(run);
+    }
   }
   for (const {seq, kind, data, run} of events) {
     if (kind === 'transport_submitted') {
@@ -170,7 +176,8 @@ export function buildConversation(messages: Message[], events: SessionEvent[], a
       turn.fallback = true;
     } else if (kind === 'round_checkpoint') {
       const run = (data as {run: number}).run;
-      if (!rolledBack.has(run)) turn.checkpoint = run;
+      if (!unavailableCheckpoints.has(run)) turn.checkpoint = run;
+      if (revertedRuns.has(run)) turn.reverted = true;
     } else if (kind === 'reasoning_delta' || kind === 'reasoning_end') {
       const report = data as {text?: string; elapsed_ms: number};
       const view = reasoning.get(turn) ?? {text: '', complete: 0, current: 0, running: false};

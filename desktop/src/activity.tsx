@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, BookOpen, Check, ChevronDown, CircleAlert, FileCheck2, FileMinus2, FilePenLine, FilePlus2,
-  FileQuestionMark, FileSearch, GitCompareArrows, LoaderCircle, Play, ShieldCheck, Terminal, Wrench, X } from 'lucide-react';
+  FileQuestionMark, FileSearch, FileText, Presentation, GitCompareArrows, LoaderCircle, Play, ShieldCheck, Terminal, Wrench, X } from 'lucide-react';
 import { activityEntries, groupedToolCalls, latestToolEvents, parseCheck, parseReview, toolSummary } from './activity-data';
 import type { FileChange, ToolCall } from './activity-data';
 import type { SessionEvent } from './session';
@@ -20,6 +20,7 @@ const toolDisplay = {
   read_file: {icon: BookOpen, label: '读取'}, list_files: {icon: FileSearch, label: '目录'},
   find_files: {icon: FileSearch, label: '查找'}, search: {icon: FileSearch, label: '搜索'},
   write_file: {icon: FilePenLine, label: '写入'}, edit_file: {icon: FilePenLine, label: '编辑'},
+  create_docx: {icon: FileText, label: 'Word 文档'}, create_pptx: {icon: Presentation, label: '演示文稿'},
   diff_preview: {icon: GitCompareArrows, label: '差异'},
 } satisfies Record<string, {icon: typeof Terminal; label: string}>;
 
