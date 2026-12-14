@@ -595,6 +595,11 @@ p, h1, h2 {margin: 0;}
   font-size: 13px; font-weight: 500;}
 .setting-value .icon-button {flex: none;}
 .compact-record-text {white-space: pre-wrap; overflow-wrap: anywhere;}
+.memory-list {display: grid; max-height: 38vh; overflow-y: auto;}
+.memory-list button[aria-pressed] {justify-content: space-between; text-align: left;}
+.memory-list small {flex: none; color: var(--muted);}
+.memory-detail {margin-top: 10px; overflow-wrap: anywhere;}
+.memory-detail .compact-record-text {margin-top: 8px; line-height: 1.65;}
 .action-fields {margin-top: 5px;}
 .action-editor:has(> button[aria-expanded="true"]) {flex-basis: 100%;}
 .workspace-path > .setting-value, .workspace-source > .setting-value {flex: 1; min-width: 0;}

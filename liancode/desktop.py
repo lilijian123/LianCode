@@ -32,6 +32,7 @@ from .collaboration.schedule import ScheduledRunStopped
 from .extensions import discover, failure_detail, register_mcp
 from .extensions.skills import Skills
 from .memory.maintenance import register_memory_tools
+from .memory.project import prepare_project_memory, read_project_memories
 from .storage import Store
 from .tools import Tools
 from .tools.permissions import ApprovalChoice, ReusableApprovalPrompt
@@ -812,6 +813,7 @@ class Desktop(QMainWindow):
         pinned = QCheckBox("固定到项目上下文")
         layout.addWidget(pinned)
         source = QLabel()
+        source.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(source)
         actions = QHBoxLayout()
         layout.addLayout(actions)
@@ -821,10 +823,11 @@ class Desktop(QMainWindow):
             entries.clear()
             entries.addItem("＋ 新建记忆")
             query = search.text().strip()
-            rows = self.store.search_memory(self.project, query, limit=100) if query else self.store.memories(self.project)
+            rows = read_project_memories(self.store, self.project, query, listing=True)
             records[:] = rows
             entries.addItems([("★ " if row["pinned"] else "") + row["title"]
-                              + ("" if row["enabled"] else "（停用）") for row in rows])
+                              + ("" if row["enabled"] else "（停用）")
+                              + (" · 项目文件（只读）" if row["read_only"] else " · SQLite") for row in rows])
             entries.setCurrentRow(0)
 
         def select(row):
@@ -835,25 +838,38 @@ class Desktop(QMainWindow):
             text.setPlainText(value["body"])
             enabled.setChecked(bool(value["enabled"]))
             pinned.setChecked(bool(value["pinned"]))
-            source.setText(f"来源 · {value['source']}")
+            readonly = value.get("read_only", False)
+            title.setReadOnly(readonly)
+            text.setReadOnly(readonly)
+            for widget in (enabled, pinned, save_button):
+                widget.setEnabled(not readonly)
+            delete_button.setEnabled(row > 0 and not readonly)
+            source.setText("项目文件 · 只读" if readonly else f"SQLite · {value['source']}")
 
         def save():
             if content := text.toPlainText().strip():
                 row = entries.currentRow()
+                if row > 0 and records[row - 1]["read_only"]:
+                    return
                 key = records[row - 1]["id"] if row > 0 else None
-                self.store.save_memory(self.project, key, title.text().strip() or content.splitlines()[0][:100],
-                                       content, enabled.isChecked(), pinned.isChecked())
+                try:
+                    note = prepare_project_memory("preference", title.text(), content)
+                except ValueError as error:
+                    QMessageBox.warning(dialog, "项目记忆", str(error))
+                    return
+                self.store.save_memory(self.project, key, note["title"], note["body"],
+                                       enabled.isChecked(), pinned.isChecked())
                 refresh()
 
         def delete():
-            if entries.currentRow() > 0:
+            if entries.currentRow() > 0 and not records[entries.currentRow() - 1]["read_only"]:
                 self.store.delete_memory(self.project, records[entries.currentRow() - 1]["id"])
                 refresh()
 
         entries.currentRowChanged.connect(select)
         search.textChanged.connect(refresh)
-        button("保存", save, actions)
-        button("删除", delete, actions)
+        save_button = button("保存", save, actions)
+        delete_button = button("删除", delete, actions)
         button("关闭", dialog.accept, actions)
         refresh()
         dialog.exec()

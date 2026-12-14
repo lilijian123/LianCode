@@ -6,6 +6,7 @@ import re
 import httpx
 
 from ..extensions import discover, failure_detail
+from ..memory.project import prepare_project_memory, read_project_memories
 from .desktop_tools import desktop_tools_operation
 
 
@@ -31,6 +32,8 @@ async def respond_extensions(store, operation, request):
         paths = [*store.settings("ui").get("projects", []), *store.projects()]
         if not isinstance(project, str) or project not in paths:
             return {"ok": False, "error": "project_not_found"}
+        if operation == "list_memory":
+            return await asyncio.to_thread(_memory, store, operation, project, request)
         return _memory(store, operation, project, request)
 
     category, name = request.get("category"), request.get("name")
@@ -102,8 +105,7 @@ def _memory(store, operation, project, request):
         query = request.get("query", "")
         if not isinstance(query, str):
             return invalid
-        rows = store.search_memory(project, query, limit=100) if query.strip() else store.memories(project)
-        return {"ok": True, "memories": [dict(row) for row in rows]}
+        return {"ok": True, "memories": read_project_memories(store, project, query, listing=True)}
     key = request.get("id")
     if key is not None and (type(key) is not int or not 0 < key < 2**53):
         return invalid
@@ -119,11 +121,13 @@ def _memory(store, operation, project, request):
     if (not isinstance(title, str) or not isinstance(body, str) or not (body := body.strip())
             or type(enabled) is not bool or type(pinned) is not bool):
         return invalid
-    title = title.strip() or body.splitlines()[0][:100]
     try:
         title.encode()
         body.encode()
+        note = prepare_project_memory("preference", title, body)
     except UnicodeEncodeError:
         return invalid
-    key = store.save_memory(project, key, title, body, enabled, pinned)
+    except ValueError:
+        return {"ok": False, "error": "memory_sensitive"}
+    key = store.save_memory(project, key, note["title"], note["body"], enabled, pinned)
     return {"ok": True, "id": key} if key is not None else {"ok": False, "error": "memory_not_found"}

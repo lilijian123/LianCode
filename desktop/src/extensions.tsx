@@ -3,6 +3,7 @@ import type { FormEvent, ReactNode } from 'react';
 import { Pencil, Plus, X } from 'lucide-react';
 import {SearchToggle} from './compact-controls';
 import {ConfirmDialog} from './overlays';
+import {memoryLabel, memoryReadOnly, type ProjectMemory as Memory} from './project-memory';
 
 type DesktopRequest = <T extends object = object>(operation: Record<string, unknown>) => Promise<T>;
 type PanelProps = {request: DesktopRequest; close: () => void};
@@ -10,7 +11,6 @@ type Category = 'skills' | 'mcp' | 'agents';
 type Extension = {enabled: boolean; description?: string; body?: string; role?: string;
   endpoint?: string; tools?: string[] | {name: string}[]};
 type ExtensionList = {extensions: Record<Category, Record<string, Extension>>; tools: string[]};
-type Memory = {id: number; title: string; body: string; enabled: number; pinned: number; source: string};
 const labels: Record<Category, string> = {skills: 'Skill', mcp: 'MCP 连接', agents: '子代理'};
 const fields = {
   skills: [['description', '用途'], ['body', 'Markdown 指令正文']],
@@ -153,7 +153,9 @@ export function ExtensionsPanel({request, close, project, task}: PanelProps & {
 export function MemoryPanel({project, request, close}: PanelProps & {project: string}) {
   const [rows, setRows] = useState<Memory[]>([]);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<number | null>(null);
+  const [selected, setSelected] = useState<Memory['id'] | null>(null);
+  const active = rows.find(row => row.id === selected);
+  const readOnly = selected !== null && (!active || memoryReadOnly(active));
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [editing, setEditing] = useState(false);
   const [record, setRecord] = useState(blankMemory);
@@ -173,12 +175,14 @@ export function MemoryPanel({project, request, close}: PanelProps & {project: st
   function select(row?: Memory) {
     setEditing(false);
     setSelected(row?.id ?? null);
-    setRecord(row ? {...row, enabled: Boolean(row.enabled), pinned: Boolean(row.pinned)} : blankMemory);
+    setRecord(row ? {title: row.title, body: row.body, source: row.source,
+      enabled: Boolean(row.enabled), pinned: Boolean(row.pinned)} : blankMemory);
     setFeedback('');
   }
 
   async function update(op: 'list_memory' | 'save_memory' | 'delete_memory', event?: FormEvent) {
     event?.preventDefault();
+    if (op !== 'list_memory' && readOnly) return;
     setBusy(true);
     setFeedback('');
     try {
@@ -206,19 +210,24 @@ export function MemoryPanel({project, request, close}: PanelProps & {project: st
       <button className="secondary-button" type="submit" style={{flexShrink: 0}} disabled={busy}>搜索</button>
       </form>
     </SearchToggle>
-    <div className="model-list">
+    <div className="model-list memory-list">
       {rows.map(row => <button key={row.id} type="button" disabled={busy} onClick={() => select(row)}
-        className={row.id === selected ? 'selected' : ''}>
-        {row.pinned ? '★ ' : ''}{row.title}{row.enabled ? '' : '（停用）'}
+        aria-pressed={row.id === selected} className={row.id === selected ? 'selected' : ''}>
+        <span>{row.pinned ? '★ ' : ''}{row.title}{row.enabled ? '' : '（停用）'}</span>
+        <small>{memoryReadOnly(row) ? '项目文件 · 只读' : 'SQLite'}</small>
       </button>)}
       <button type="button" disabled={busy} onClick={() => {select(); setEditing(true);}}><Plus size={14}/> 新建记忆</button>
     </div>
-    {selected !== null && !editing && <div className="compact-panel-row"><strong>{record.title}</strong>
-      <small>{record.enabled ? '启用' : '停用'}{record.pinned ? ' · 固定' : ''}</small>
-      <details><summary>正文</summary><p className="compact-record-text">{record.body}</p></details>
-      <button type="button" className="icon-button" title="编辑记忆" aria-label="编辑记忆" onClick={() => setEditing(true)}><Pencil size={15}/></button>
+    {active && !editing && <div className="memory-detail">
+      <div className="compact-panel-row">
+        <strong>{active.title}</strong>
+        {!readOnly && <button type="button" className="icon-button" title="编辑记忆" aria-label="编辑记忆"
+          disabled={busy} onClick={() => setEditing(true)}><Pencil size={15}/></button>}
+      </div>
+      <small className="muted">{memoryLabel(active)} · {active.enabled ? '启用' : '停用'}{active.pinned ? ' · 固定' : ''}</small>
+      <p className="compact-record-text">{active.body}</p>
     </div>}
-    {editing && <form className="connection-form" onSubmit={event => void update('save_memory', event)}>
+    {editing && !readOnly && <form className="connection-form" onSubmit={event => void update('save_memory', event)}>
       <fieldset disabled={busy}>
         <label>标题<input value={record.title} onChange={event => setRecord({...record, title: event.target.value})}/></label>
         <label>正文<textarea required style={textAreaStyle} rows={5} value={record.body}
@@ -235,7 +244,7 @@ export function MemoryPanel({project, request, close}: PanelProps & {project: st
         </div>
       </fieldset>
     </form>}
-    {confirmDelete && <ConfirmDialog message={`删除记忆「${record.title}」？`} cancel={() => setConfirmDelete(false)}
+    {confirmDelete && !readOnly && <ConfirmDialog message={`删除记忆「${record.title}」？`} cancel={() => setConfirmDelete(false)}
       confirm={() => {setConfirmDelete(false); void update('delete_memory');}}/>}
     <p className="muted" role="status">{busy ? '正在处理…' : feedback}</p>
   </ManagementDialog>;

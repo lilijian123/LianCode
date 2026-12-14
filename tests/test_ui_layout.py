@@ -9,18 +9,54 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QInputDialog, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QInputDialog, QListWidget, QPlainTextEdit, QPushButton
 
 from liancode.agent import Agent, ModelConnection
 from liancode.agent.capabilities import Capabilities
 from liancode.collaboration import CronScheduler
 from liancode.desktop import Desktop
+from liancode.memory.project import save_project_memory
 from liancode.storage import Store
 from liancode.tools import Tools
 from liancode.ui.automation import AutomationDialog
 
 
 class DesktopLayoutTest(unittest.TestCase):
+    def test_project_file_is_read_only_without_disabling_manual_edits(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            project = root / "季报"
+            project.mkdir()
+            store = Store(root / "session.sqlite")
+            store.new_task(str(project), "任务")
+            store.save("models", "test", asdict(ModelConnection("test", "https://test.invalid/v1", "test")))
+            store.save_memory(str(project), None, "标题", "手动正文", True, False)
+            save_project_memory(project, {"kind": "preference", "title": "标题", "body": "文件正文"})
+            window = Desktop(store)
+
+            def inspect(dialog):
+                entries = dialog.findChild(QListWidget)
+                editor = dialog.findChild(QPlainTextEdit)
+                actions = {button.text(): button for button in dialog.findChildren(QPushButton)}
+                self.assertEqual(entries.count(), 3)
+                for index, text, readonly in ((2, "文件正文", True), (1, "手动正文", False)):
+                    entries.setCurrentRow(index)
+                    self.assertEqual(editor.toPlainText(), text)
+                    self.assertEqual(editor.isReadOnly(), readonly)
+                    self.assertEqual(actions["保存"].isEnabled(), not readonly)
+                    self.assertEqual(actions["删除"].isEnabled(), not readonly)
+                editor.setPlainText("改过的正文")
+                actions["保存"].click()
+
+            try:
+                window.set_project(str(project))
+                with patch.object(QDialog, "exec", inspect):
+                    window.edit_memory()
+                self.assertEqual([row["body"] for row in store.memories(str(project))], ["改过的正文"])
+            finally:
+                window.close()
+
     def test_mcp_catalog_can_allow_calls_with_approval(self):
         app = QApplication.instance() or QApplication([])
         with tempfile.TemporaryDirectory() as temporary:

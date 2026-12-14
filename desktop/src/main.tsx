@@ -56,6 +56,8 @@ const errorLabels: Record<string, string> = {
   background_work_inactive: '这个后台任务已结束或不在当前对话中',
   task_not_found: '找不到该对话',
   invalid_request: '请求数据无效，请检查输入',
+  memory_sensitive: '记忆可能包含凭据，请移除敏感内容后再保存',
+  memory_not_found: '记忆已不存在，请重新选择',
   approval_not_pending: '这条审批已经结束',
   task_busy: '这条对话仍在执行',
   invalid_model: '模型配置无效，请检查地址、密钥和高级设置',
@@ -1554,7 +1556,7 @@ function App() {
         refresh={refreshModels} createRequested={createProvider} onCreateHandled={() => setCreateProvider(false)}
         onSaved={indicateSaved}/>}/>}
     {management === 'extensions' && <ExtensionsPanel project={project || null} task={task} request={request} close={() => setManagement(null)}/>}
-    {management === 'memory' && project && <MemoryPanel project={project} request={request} close={() => setManagement(null)}/>}
+    {management === 'memory' && project && <MemoryPanel key={project} project={project} request={request} close={() => setManagement(null)}/>}
     {(management === 'catalog' || management === 'results' || management === 'automation') && project &&
       <ToolsPanel view={management} project={project} task={task} model={model} active={active || submitting} events={events}
         request={request} submit={send} close={() => setManagement(null)}/>}

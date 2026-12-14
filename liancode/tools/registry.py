@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from ..memory.project import MEMORY_KINDS, prepare_project_memory, save_project_memory, search_project_memory
+from ..memory.project import MEMORY_KINDS, memory_excerpt, prepare_project_memory, read_project_memories, save_project_memory
 from .classifier import classify_action
 from .coding import detect_tests, fetch_url, web_search
 from .git import GIT_TOOLS, inspect_git
@@ -536,10 +536,8 @@ class Tools:
             path.write_text(arguments["text"], encoding="utf-8", newline="")
             return f"已写入 {path.relative_to(self.project)}"
         if name == "search_memory":
-            query = arguments["query"]
-            rows = [*search_project_memory(self.project, query),
-                    *(self.store.search_memory(str(self.project), query) if self.store else [])]
-            return "\n\n".join(f"[{row['id']}] {row['title']}\n{row['body']}" for row in rows[:8]) or "未找到项目记忆"
+            rows = read_project_memories(self.store, self.project, arguments["query"])
+            return "\n\n".join(map(memory_excerpt, rows)) or "未找到项目记忆"
         if name in ("web_search", "fetch_url"):
             if self.http_client is None:
                 raise ValueError("当前运行未配置 HTTP 客户端")
