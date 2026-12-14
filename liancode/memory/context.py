@@ -11,7 +11,7 @@ def size(value):
     return (len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 2) // 3
 
 
-def context_measurement(messages, schemas, rules, memory, limit, compact_percent):
+def context_measurement(messages, schemas, rules, memory, limit, compact_percent, *, wire_tokens=None):
     system = messages[0]
     summary_tokens = size(system["content"]) - size(rules)
     memory_tokens = size("\n\n检索到的项目记忆\n" + memory) - size("") if memory else 0
@@ -28,6 +28,15 @@ def context_measurement(messages, schemas, rules, memory, limit, compact_percent
         else:
             tokens["history"] += total
     used = sum(tokens.values())
+    if wire_tokens is not None and used != wire_tokens:
+        # Protocol conversion, images and request hooks change the final total. Keep category
+        # estimates non-negative, even if a hook removed most of the original request.
+        if wire_tokens > used:
+            tokens["history"] += wire_tokens - used
+        else:
+            tokens = {key: value * wire_tokens // used for key, value in tokens.items()}
+            tokens["system_and_rules"] += wire_tokens - sum(tokens.values())
+        used = wire_tokens
     tokens["remaining"] = max(0, limit - used)
     return {"input_tokens": used, "limit": limit, "estimated": True, "compact_percent": compact_percent,
             "breakdown": {key: {"tokens": value, "percent": value / max(used, limit) * 100}
@@ -109,12 +118,16 @@ class SessionContext:
         self.compaction_unavailable = False
         self.compaction_savings = 0
 
-    async def prepare(self, rules, schemas, budget, summarize, event, force=False, *, save_checkpoint=None, compact_percent=80):
+    async def prepare(self, rules, schemas, budget, summarize, event, force=False, *, save_checkpoint=None,
+                      compact_percent=80, model_view=None, allow_summary=True):
         records = self.store.message_records(self.task, self.cutoff)
+        if model_view:
+            records = [(key, model_view(message)) for key, message in records]
         fixed = size(rules) + size(schemas) + (size(self.user_message) if self.user_id <= self.cutoff else 0)
         threshold = budget * compact_percent // 100
         remaining = sum(size(message) for _, message in records)
-        if (force or not self.compaction_unavailable) and (force or fixed + size(self.summary) + remaining > threshold):
+        above_threshold = fixed + size(self.summary) + remaining > threshold
+        if allow_summary and (force or (not self.compaction_unavailable and above_threshold)):
             groups = message_groups(records)
             included = []
             source_budget = max(0, budget * 3 // 4 - size(self.summary) - 200)
@@ -127,6 +140,7 @@ class SessionContext:
                     item = dict(compact_tool_context(message, record_limit),
                                 id=key, content=excerpt(message["content"], record_limit))
                     item.pop("thinking", None)
+                    item.pop("reasoning_content", None)
                     compacted_source.append(item)
                 cost = size(compacted_source)
                 if cost > source_budget:

@@ -20,7 +20,10 @@ from ..tools import BUILTINS, ToolOutcome, Tools, WorkspaceReview, schema
 from ..tools.checkpoint import RoundCheckpoint
 from ..tools.permissions import ApprovalChoice, ApprovalFeedback, PermissionMode
 from .capabilities import Capabilities
-from .model import IncompleteModelStream, ModelContextOverflow, connection_error, retry_model, stream, transient_model_error
+from .model import (
+    IMAGE_ALLOWANCE, IncompleteModelStream, ModelContextOverflow, advertised_tools, connection_error,
+    model_message, response_reserve, retry_model, stream, transient_model_error,
+)
 from .hooks import Hooks
 from .recovery import recover_expired_leases
 
@@ -42,16 +45,22 @@ class Agent:
         self.fallback = fallback
         self._failed_over = False
 
-    async def request(self, config, secret, messages, schemas, event, emit):
-        request = await self.hooks.dispatch("BeforeModelRequest", {"messages": messages})
-        messages = request["messages"]
+    def active_model(self, config, images):
+        if self._failed_over and self.fallback and (not images or self.fallback[1].vision):
+            return self.fallback[1]
+        return config
+
+    async def request(self, config, secret, messages, schemas, event, emit, *, replan=None, on_estimate=None):
         has_images = any(isinstance(message.get("content"), list) for message in messages)
         usable_fallback = self.fallback and (not has_images or self.fallback[1].vision)
 
         async def send(client, connection, credential):
-            advertised = schemas if connection.tool_calling is not False else []
+            request = await self.hooks.dispatch("BeforeModelRequest", {"messages": messages})
+            advertised = advertised_tools(connection, schemas)
             message, usage = await retry_model(
-                lambda: stream(client, connection, credential, messages, advertised, emit), connection.retries, event)
+                lambda: stream(client, connection, credential, request["messages"], advertised, emit,
+                               on_estimate=on_estimate),
+                connection.retries, event)
             if connection.tool_calling is False and message.pop("tool_calls", None):
                 event("model_tools_unsupported", {"model": connection.model})
             return message, usage
@@ -66,6 +75,8 @@ class Agent:
                 backup = self.fallback[1]
                 event("model_fallback", {"connection": backup.name, "model": backup.model, "from": config.name})
         client, backup, key = self.fallback
+        if replan:
+            messages, schemas = await replan(backup)
         message, usage = await send(client, backup, key)
         return message, dict(usage, connection=backup.name, model=backup.model, context_limit=backup.context_tokens)
 
@@ -351,7 +362,7 @@ class Agent:
                     event("usage", dict(usage, purpose="compaction"))
                     return message["content"]
 
-                async def prepare(force=False):
+                async def prepare(connection, advertised, budget, force=False, *, replay=False):
                     decisions = team.pending_requests()
                     rules = supervised_context(identity, skill_context, memory, planning.dag_snapshot(), decisions)
 
@@ -363,15 +374,19 @@ class Agent:
                         )
 
                     percent = preferences["compact_percent"]
-                    messages = await session.prepare(rules, model_schemas, config.context_tokens, summarize, event, force,
-                                                     compact_percent=percent, save_checkpoint=save_checkpoint)
+                    messages = await session.prepare(
+                        rules, advertised, budget, summarize, event, force, compact_percent=percent,
+                        save_checkpoint=save_checkpoint, model_view=partial(model_message, connection, advertised),
+                        allow_summary=not replay,
+                    )
                     return messages, rules, memory, percent
 
                 if action == "/compact":
                     previous = session.cutoff
-                    messages, rules, memory, percent = await prepare(force=True)
-                    schemas = model_schemas if config.tool_calling is not False else []
-                    report = context_measurement(messages, schemas, rules, memory, config.context_tokens, percent)
+                    connection = self.active_model(config, False)
+                    budget = connection.context_tokens - response_reserve(connection)
+                    messages, rules, memory, percent = await prepare(connection, [], budget, force=True)
+                    report = context_measurement(messages, [], rules, memory, connection.context_tokens, percent)
                     event("context_window", dict(report, purpose="compaction"))
                     if session.cutoff > previous:
                         outcome, result = "saved", "已保存会话摘要"
@@ -419,15 +434,48 @@ class Agent:
                 last_failure = None
             if capabilities and (notes := capabilities.drain()):
                 save([{"role": "user", "content": "后台任务完成\n" + notes, "origin": "internal"}])
-            if prepare:
-                messages, context_rules, memory, compact_percent = await prepare(force=recover_context)
-                advertised = schemas if config.tool_calling is not False else []
-                report = context_measurement(messages, advertised, context_rules, memory,
-                                             config.context_tokens, compact_percent)
-                if journal:
+            messages = measurement = report = None
+            reserve = 0
+            planned = self.active_model(config, images)
+
+            def estimate(tokens):
+                nonlocal report
+                if report is None:  # A transient retry repeats the same request.
+                    report = context_measurement(*measurement, wire_tokens=tokens)
+                    report["response_reserved"] = reserve
                     event("context_window", report)
-            else:
-                messages = context(rules, history, schemas, config.context_tokens)
+
+            async def plan(connection, *, replay=False):
+                nonlocal messages, measurement, report, reserve
+                advertised = advertised_tools(connection, schemas)
+                reserve = response_reserve(connection)
+                budget = connection.context_tokens - reserve - IMAGE_ALLOWANCE * len(images)
+                if prepare:
+                    messages, context_rules, memory, percent = await prepare(
+                        connection, advertised, budget, force=recover_context and not replay, replay=replay)
+                    if journal:
+                        measurement = (messages, advertised, context_rules, memory, connection.context_tokens, percent)
+                        report = None
+                else:
+                    visible = [model_message(connection, advertised, item) for item in history]
+                    messages = context(rules, visible, advertised, budget)
+                if not images:
+                    return messages, advertised
+                index = next(i for i in range(len(messages) - 1, -1, -1) if messages[i]["role"] == "user")
+                parts = [{"type": "text", "text": messages[index]["content"]}]
+                parts.extend({"type": "image_url", "image_url": {"url": image}} for image in images)
+                outgoing = list(messages)
+                outgoing[index] = dict(messages[index], content=parts)
+                return outgoing, advertised
+
+            outgoing, advertised = await plan(planned)
+
+            async def replan(connection):
+                if connection is planned:
+                    return outgoing, advertised
+                # Re-select from the saved history; a replay must not run a second summary or any tool.
+                return await plan(connection, replay=True)
+
             partial = []
             thinking = []
             thinking_ms = 0
@@ -445,15 +493,10 @@ class Agent:
                     event(kind, value)
 
             try:
-                outgoing = messages
-                if images:
-                    index = next(index for index in range(len(messages) - 1, -1, -1)
-                                 if messages[index]["role"] == "user")
-                    parts = [{"type": "text", "text": messages[index]["content"]}]
-                    parts.extend({"type": "image_url", "image_url": {"url": image}} for image in images)
-                    outgoing = list(messages)
-                    outgoing[index] = dict(messages[index], content=parts)
-                message, usage = await self.request(config, secret, outgoing, schemas, event, relay)
+                options = {"replan": replan} if self.fallback else {}
+                if measurement:
+                    options["on_estimate"] = estimate
+                message, usage = await self.request(config, secret, outgoing, advertised, event, relay, **options)
             except ModelContextOverflow as error:
                 event("usage", {})
                 if not prepare or recover_context:
@@ -474,10 +517,8 @@ class Agent:
             event("usage", usage)
             if prepare and journal and (input_tokens := usage.get("prompt_tokens")) is not None:
                 limit = usage.get("context_limit", config.context_tokens)
-                if self.fallback and usage.get("connection") == self.fallback[1].name:
-                    advertised = schemas if self.fallback[1].tool_calling is not False else []
-                    report = context_measurement(messages, advertised, context_rules, memory, limit, compact_percent)
-                event("context_window", dict(report, input_tokens=input_tokens, estimated=False,
+                actual = context_measurement(*measurement, wire_tokens=input_tokens)
+                event("context_window", dict(actual, limit=limit, estimated=False, response_reserved=reserve,
                                              cached_tokens=usage.get("cached_tokens")))
             rounds += 1
             recover_context = False

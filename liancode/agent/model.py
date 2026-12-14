@@ -9,6 +9,8 @@ from time import monotonic, time
 
 import httpx
 
+from ..memory.context import size
+
 KEYRING_SERVICE = "LianCode/model"
 MODEL_CAPABILITIES = ("tool_calling", "vision", "reasoning")
 
@@ -94,7 +96,7 @@ def _anthropic_payload(payload, messages, schemas, connection):
                 history[-1]["content"].extend(blocks)
             else:
                 history.append({"role": role, "content": blocks})
-    payload.update(messages=history, max_tokens=4096)
+    payload.update(messages=history)
     payload.pop("stream_options")
     if system:
         payload["system"] = "\n\n".join(system)
@@ -219,23 +221,70 @@ async def test_connection(client, config, secret):
     return "连接成功"
 
 
-async def stream(client, config, secret, messages, schemas, emit):
-    wire_messages = []
-    for message in messages:
-        wire = {key: value for key, value in message.items() if key not in ("thinking", "origin")}
-        thinking = message.get("thinking", {})
-        if schemas and thinking.get("connection") == config.name and thinking.get("reasoning_content"):
+# Images are metered by the provider, not by the length of their base64 transport.
+IMAGE_ALLOWANCE = 1024
+
+
+def advertised_tools(config, schemas):
+    return [] if config.tool_calling is False else schemas
+
+
+def response_reserve(config):
+    return min(4096, max(32, config.context_tokens // 8))
+
+
+def model_message(config, schemas, message):
+    """Discard local-only history before selection. Never mutate the saved conversation."""
+    wire = {key: value for key, value in message.items() if key not in ("thinking", "origin")}
+    thinking = message.get("thinking", {})
+    if thinking.get("connection") == config.name:
+        if config.protocol == "Anthropic Messages":
+            if message.get("tool_calls") and thinking.get("blocks"):
+                wire["thinking"] = {"connection": config.name, "blocks": thinking["blocks"]}
+        elif schemas and thinking.get("reasoning_content"):
             wire["reasoning_content"] = thinking["text"]
-        wire_messages.append(wire)
-    payload = {"model": config.model, "messages": wire_messages, "stream": True,
-               "stream_options": {"include_usage": True}}
-    if schemas:
-        payload["tools"] = schemas
+    return wire
+
+
+def input_size(payload):
+    # Estimate only fields consumed as context, after protocol conversion and request hooks.
+    data = {k: payload[k] for k in ("system", "tools") if k in payload}
+    data["messages"] = []
+    images = 0
+    for message in payload["messages"]:
+        if isinstance(message.get("content"), list):
+            blocks = []
+            for block in message["content"]:
+                if block["type"] in ("image_url", "image"):
+                    images += 1
+                else:
+                    blocks.append(block)
+            message = dict(message, content=blocks)
+        data["messages"].append(message)
+    return size(data) + images * IMAGE_ALLOWANCE
+
+
+async def stream(client, config, secret, messages, schemas, emit, *, on_estimate=None):
+    schemas = advertised_tools(config, schemas)
+    payload = {"model": config.model, "stream": True, "stream_options": {"include_usage": True}}
     headers = {"Authorization": f"Bearer {secret}"} if secret else {}
     anthropic = config.protocol == "Anthropic Messages"
     if anthropic:
         _anthropic_payload(payload, messages, schemas, config.name)
         headers = anthropic_headers(secret)
+    else:
+        payload["messages"] = [model_message(config, schemas, message) for message in messages]
+        if schemas:
+            payload["tools"] = schemas
+
+    estimate = input_size(payload)
+    remaining = config.context_tokens - estimate
+    if remaining < response_reserve(config):
+        raise ModelContextOverflow("本次模型输入超过上下文预算，请缩短输入或调整模型预算")
+    if on_estimate:
+        on_estimate(estimate)
+    if anthropic:
+        payload["max_tokens"] = min(4096, remaining)
     usage = {}
     parts = []
     calls = {}
