@@ -8,7 +8,7 @@ import httpx
 
 from ..collaboration import Teams, Worktrees
 from ..collaboration.active import WorkStopped, current_work, record_work_text
-from ..extensions.mcp import discover_configured_mcp, register_mcp
+from ..extensions.mcp import DISCOVER, MCPDirectory
 from ..extensions.skills import Skills
 from ..memory import ContextLimit, SessionContext, context
 from ..memory.context import context_measurement, supervised_context
@@ -166,7 +166,6 @@ class Agent:
                 await hooks.dispatch("SessionStart", payload.copy())
             except Exception as error:
                 event("hook_error", {"hook": "SessionStart", "name": "会话", "error": type(error).__name__})
-            mcp_connections = await discover_configured_mcp(self.store, event) if preferences["mcp_enabled"] else {}
             submission = await hooks.dispatch("UserPromptSubmit", {"task": task, "project": project, "prompt": prompt})
             user_message = {"role": "user", "content": submission["prompt"]}
             user_id = self.store.add_message(task, user_message)
@@ -174,7 +173,7 @@ class Agent:
             await self.run_task(task, project_path, config, secret, event, state, emit, user_id, user_message,
                                 approve=approval, run=run, hooks=hooks, workspace=workspace,
                                 permission_mode=permission_mode,
-                                mcp_connections=mcp_connections, coordinator=coordinator,
+                                coordinator=coordinator,
                                 cooperating_writer=cooperating_writer, preferences=preferences, **options)
         except asyncio.CancelledError:
             status, reason = "已停止", "cancelled"
@@ -213,7 +212,7 @@ class Agent:
 
     async def run_task(self, task, project, config, secret, event, state, emit, user_id, user_message,
                        approve=None, direct=None, unattended=False, job_control=None, run=None, *, hooks, workspace,
-                       mcp_connections, preferences, coordinator=False, cooperating_writer=False,
+                       preferences, coordinator=False, cooperating_writer=False,
                        permission_mode: PermissionMode = "ask", project_sources=(), free_conversation=False,
                        referenced_text="", images=(), steer=None, active_work=None):
         directory = (f"这是自由对话，独立工作目录为 {project}，无关联项目。" if free_conversation
@@ -237,6 +236,7 @@ class Agent:
         command, _, body = user_message["content"].partition("\n")
         action, _, name = command.partition(" ")
         name = name.strip()
+        local_goal = action == "/goal" and (name in ("status", "clear") or not (name or body.strip()))
         material = "\n\n用户为本轮附加的上下文\n\n" + referenced_text if referenced_text else ""
         if material and (action == "/compact" or (action == "/goal" and name in ("status", "clear", ""))):
             raise ContextLimit("此命令不接收附件，请先移除附件或输入任务")
@@ -244,14 +244,21 @@ class Agent:
         tools = Tools(project, approve, event, self.store, self.store.settings("disabled_tools"),
                       workspace.capture if preferences["diff_baseline"] else None,
                       hooks, permission_mode=permission_mode, http_client=self.client)
-        capabilities = None
+        capabilities = mcp = None
         if approve:
-            register_mcp(tools, self.store, connections=mcp_connections)
+            model_tools = config.tool_calling is not False or (self.fallback and self.fallback[1].tool_calling is not False)
+            local_command = action == "/compact" or local_goal
+            if preferences["mcp_enabled"] and (
+                (direct and direct[0].startswith("mcp_"))
+                or (model_tools and not local_command and (not direct or direct[0] in ("delegate", "workflow_run")))
+            ):
+                mcp = MCPDirectory(tools, self.store)
             candidates = register_memory_tools(tools, self.store, project, user_message["content"])
             if candidates:
                 event("memory_candidates", {"items": candidates})
             capabilities = Capabilities(self, task, project, config, secret, tools, event, approve,
-                                        coordinator=coordinator, cooperating_writer=cooperating_writer, active_work=active_work)
+                                        coordinator=coordinator, cooperating_writer=cooperating_writer,
+                                        active_work=active_work, mcp=mcp)
             capabilities.register()
         skill_context = ""
 
@@ -262,12 +269,16 @@ class Agent:
                 status = "failed"
             else:
                 child = agents[name]
-                allowed_names = allowed_tools & set(child["tools"]) - {"delegate"}
+                requested = set(child["tools"]) - {"delegate", DISCOVER}
+                allowed_names = allowed_tools & requested
+                if mcp and unrestricted:
+                    allowed_names.update(mcp.declared(requested))
                 child_history = [{"role": "user", "content": request}]
                 event("tool", {"name": f"子代理/{name}", "summary": f"开始委派 · {request}"})
                 async def execute():
                     rules = supervised_context(f"{identity}\n子代理职责：{child['role']}", skill_context, memory, [], [])
-                    return await self.loop(config, secret, rules, child_history, tools.schemas(allowed_names),
+                    schemas = partial(mcp.schemas, allowed_names) if mcp else tools.schemas(allowed_names)
+                    return await self.loop(config, secret, rules, child_history, schemas,
                                            partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}",
                                                    return_outcome=True),
                                            event, record_work_text, lambda _: None, images=images if action == "/agent" else ())
@@ -295,7 +306,7 @@ class Agent:
             tool_names = set(tools.entries)
             if approve or unattended:
                 tool_names.add("load_skill")
-            skills = Skills(self.store, project, tool_names=tool_names)
+            skills = Skills(self.store, project, tool_names=tool_names, deferred_tool=mcp.server_for if mcp else None)
             if approve or unattended:
                 skills.register(tools)
             allowed_tools = {
@@ -306,18 +317,23 @@ class Agent:
             }
 
             skill = None
+            eligible = allowed_tools.copy()
+            if mcp:
+                for item in skills.metadata.values():
+                    eligible.update(mcp.declared(item.requires_tools))
             if action == "/skill":
                 skill = skills.metadata.get(name)
-                if skill is None or not allowed_tools.issuperset(skill.requires_tools):
+                if skill is None or not eligible.issuperset(skill.requires_tools):
                     event("skill_activated", {"name": name, "trigger": "explicit", "status": "failed",
                                               "description": "Skill 不可用或需要未授权的工具"})
                     raise ContextLimit(f"Skill 不可用：{name}")
                 if skill.requires_tools:
-                    allowed_tools.intersection_update(skill.requires_tools)
+                    allowed_tools = set(skill.requires_tools)
             else:
                 if not direct and action not in {"/agent", "/compact", "/goal"}:
-                    if preferences["skills_auto"] and (matched := skills.match(user_message["content"], allowed_tools)):
-                        skill, allowed_tools = matched
+                    if preferences["skills_auto"] and (matched := skills.match(user_message["content"], eligible)):
+                        skill, required = matched
+                        allowed_tools = set(required)
             if skill is not None:
                 skill_context = f"本轮 Skill · {skill.name}\n{await skills.load({'name': skill.name})}"
                 event("skill_activated", {"name": skill.name, "description": skill.description,
@@ -326,7 +342,14 @@ class Agent:
             elif listing := skills.listing():
                 skill_context = "可按需加载的 Skill\n" + listing
 
-            model_schemas = tools.schemas(allowed_tools)
+            unrestricted = skill is None or (action == "/skill" and not skill.requires_tools)
+            if mcp and direct and (unrestricted or direct[0] in allowed_tools) and (server := mcp.server_for(direct[0])):
+                if direct[0] in await mcp.load({server}):
+                    allowed_tools.add(direct[0])
+            if mcp and unrestricted and not direct and action != "/agent":
+                mcp.offer(allowed_tools)
+            model_schemas = (partial(mcp.schemas, allowed_tools, prompt=user_message["content"])
+                             if mcp else tools.schemas(allowed_tools))
             return_tool = partial(tools.invoke, allowed=allowed_tools, return_outcome=True)
             if job_control and capabilities:
                 job_control(capabilities.collaboration.jobs.cancel)
@@ -335,7 +358,7 @@ class Agent:
                 outcome = await return_tool(*direct)
             elif action == "/agent":
                 outcome = await return_tool("delegate", {"name": name, "request": body + material})
-            elif action == "/goal" and capabilities and (name in ("status", "clear") or not (name or body.strip())):
+            elif local_goal and capabilities:
                 result = json.dumps(capabilities.goal.clear() if name == "clear" else capabilities.goal.status(),
                                     ensure_ascii=False)
             else:
@@ -448,6 +471,8 @@ class Agent:
             async def plan(connection, *, replay=False):
                 nonlocal messages, measurement, report, reserve
                 advertised = advertised_tools(connection, schemas)
+                if callable(advertised):
+                    advertised = await advertised()
                 reserve = response_reserve(connection)
                 budget = connection.context_tokens - reserve - IMAGE_ALLOWANCE * len(images)
                 if prepare:

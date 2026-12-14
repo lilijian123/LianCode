@@ -22,6 +22,7 @@ class Store:
     def __init__(self, path: Path):
         self.path = path
         self.event_changed = lambda task: None
+        self._setting_stamps = {}
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -410,9 +411,15 @@ class Store:
             db.execute("""INSERT INTO events(task,run,kind,body)
                           SELECT task,id,'round_checkpoint_expired',json_object('run',id) FROM runs WHERE id=?""", (run,))
 
+    def setting_stamp(self, category, name):
+        """Invalidate in-process derived data even when a setting is removed and restored."""
+        return self._setting_stamps.setdefault((category, name), object())
+
     def save(self, category, name, data):
         self._query("INSERT OR REPLACE INTO settings VALUES(?,?,?)",
                     (category, name, json.dumps(data, ensure_ascii=False)))
+        self._setting_stamps.pop((category, name), None)
 
     def delete(self, category, name):
         self._query("DELETE FROM settings WHERE category=? AND name=?", (category, name))
+        self._setting_stamps.pop((category, name), None)

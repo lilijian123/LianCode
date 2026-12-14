@@ -17,7 +17,8 @@ HEARTBEAT_SECONDS = 30
 
 class Capabilities:
     def __init__(self, agent, task, project, config, secret, tools, event, approve, recover=True, *, coordinator=False,
-                 cooperating_writer=False, active_work=None):
+                 cooperating_writer=False, active_work=None, mcp=None):
+        self.mcp = mcp
         self.agent, self.project, self.config = agent, project, config
         self.secret, self.tools, self.event, self.approve = secret, tools, event, approve
         self.planning = Planning(agent.store, project, task)
@@ -114,6 +115,8 @@ class Capabilities:
             available = set(BUILTINS) | {"load_skill"}
             available.update(name for name, item in self.tools.entries.items() if item.source.startswith("MCP/"))
             allowed = set(tools)
+            if self.mcp:
+                available.update(self.mcp.declared(allowed))
             unavailable = allowed - available
             if unavailable:
                 raise ValueError("工作流节点工具不可用：" + "、".join(sorted(unavailable)))
@@ -122,7 +125,7 @@ class Capabilities:
             rules += "最终输出符合此 JSON Schema 的 JSON：" + json.dumps(schema_value, ensure_ascii=False)
         content = await self.agent.loop(
             self.config, self.secret, rules, [{"role": "user", "content": prompt}],
-            self.tools.schemas(allowed),
+            partial(self.mcp.schemas, allowed) if self.mcp else self.tools.schemas(allowed),
             partial(self.tools.invoke, allowed=allowed, actor=f"workflow/{label}", return_outcome=True),
             self.event, lambda *_: None, lambda _: None,
         )

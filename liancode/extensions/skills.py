@@ -47,7 +47,8 @@ def _string_list(fields, key):
 
 
 class Skills:
-    def __init__(self, store, project, *, tool_names=None):
+    def __init__(self, store, project, *, tool_names=None, deferred_tool=None):
+        self.deferred_tool = deferred_tool
         self.skills = {}
         self.metadata: dict[str, SkillMetadata] = {}
         self.diagnostics: list[str] = []
@@ -117,7 +118,10 @@ class Skills:
             triggers = _string_list(fields, "triggers")
             requires_tools = _string_list(fields, "requires_tools")
             if self.tool_names is not None and (unknown_tools := set(requires_tools) - self.tool_names):
-                raise ValueError(f"未知工具 · {', '.join(sorted(unknown_tools))}")
+                if self.deferred_tool:
+                    unknown_tools = {name for name in unknown_tools if not self.deferred_tool(name)}
+                if unknown_tools:
+                    raise ValueError(f"未知工具 · {', '.join(sorted(unknown_tools))}")
         except (OSError, ValueError, YAMLError) as error:
             self.diagnostics.append(f"{path} · {error}")
             return

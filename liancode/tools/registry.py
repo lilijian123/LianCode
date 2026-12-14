@@ -295,7 +295,7 @@ class Tools:
             if file_approval:
                 permission["resource"] = str(path.relative_to(self.project))
                 scope = (actor, name, classification, str(path))
-            if tests or file_approval or self.permission_mode != "ask":
+            if tests or file_approval or entry.action == "remote" or self.permission_mode != "ask":
                 self.policy.refresh()
             decision = self.policy.decide(actor=actor, tool=name, action=entry.action, resource=path,
                                           classification=classification, grants=grants)
@@ -376,7 +376,7 @@ class Tools:
             mode = self.permission_mode
             if mode == "ask" and file_approval and self.policy.rules.get(name) == "assist":
                 mode = "assist"
-            if mode != "ask" and self.approve is not None and not ask_each_time:
+            if mode != "ask" and self.approve is not None and not ask_each_time and entry.action != "remote":
                 relative = path.relative_to(self.project) if path is not None else None
                 if mode == "full" or (scope is not None and relative.parts
                                       and all(part.lower() not in ASSIST_EXCLUDED_PATHS for part in relative.parts)
@@ -397,6 +397,11 @@ class Tools:
 
             permission["reason"] = "prompted" if self.approve is not None else "approval_unavailable"
             answer = await self.approve(prompt) if self.approve is not None else False
+            if entry.action == "remote" and answer is True:
+                self.policy.refresh()
+                if self.policy.rules.get(name) != "allow":
+                    permission.update(decision="blocked", reason="policy_denied")
+                    raise PermissionDenied("项目权限已变更，未发送 MCP 请求")
             if file_approval and (answer is True or answer is ApprovalChoice.REUSE):
                 self.policy.refresh()
                 if self.policy.rules.get(name) == "deny":
