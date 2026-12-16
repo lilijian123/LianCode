@@ -19,6 +19,20 @@ export const taskTemplates = {
   ],
 } as const;
 
+export type TaskTemplate = (typeof taskTemplates)[keyof typeof taskTemplates][number];
+
+export function starterChoices(scope: keyof typeof taskTemplates) {
+  const all = taskTemplates[scope];
+  const primaryIds: string[] = scope === 'project' ? ['review', 'test', 'guide'] : ['summary', 'word', 'slides'];
+  return {primary: all.filter(item => primaryIds.includes(item.id)), more: all.filter(item => !primaryIds.includes(item.id))};
+}
+
+export function conversationTitle(text: string, template?: Pick<TaskTemplate, 'title' | 'prompt'>, autoTitle = true) {
+  if (!autoTitle) return '新建对话';
+  if (template && text.startsWith(template.prompt)) return template.title;
+  return Array.from(text.split('\n')[0]).slice(0, 40).join('');
+}
+
 export function draftFromTask(draft: string, prompt: string) {
   const text = draft.trimEnd();
   if (text.split('\n\n').includes(prompt)) return draft;

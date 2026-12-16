@@ -111,8 +111,8 @@ export function ProjectFiles({project, request, changes, revision, open}: {proje
   </section>;
 }
 
-export function FilePreviewDialog({file, agent, open, close}: {file: FilePreview; agent?: FileChange | null;
-  open?: (editor: 'code' | 'default') => Promise<void>; close: () => void}) {
+export function FilePreviewDialog({file, agent, open, close, quote}: {file: FilePreview; agent?: FileChange | null;
+  open?: (editor: 'code' | 'default') => Promise<void>; close: () => void; quote?: () => void}) {
   const [error, setError] = useState('');
   const [showDiff, setShowDiff] = useState(false);
   const [copied, setCopied] = useState('');
@@ -142,6 +142,10 @@ export function FilePreviewDialog({file, agent, open, close}: {file: FilePreview
           setError('');
           void open('default').catch(error => setError(error instanceof Error ? error.message : String(error)));
         }}>用默认应用打开</button>}
+        {quote && <button type="button" className="secondary-button" title="将下方正文附加到当前草稿，不会自动发送或附带原件"
+          onClick={() => {
+            try {quote();} catch (error) {setError(error instanceof Error ? error.message : String(error));}
+          }}>引用正文到草稿</button>}
         <button type="button" className="secondary-button" onClick={() => void copyLocation()}>
           {copied === file.office.location ? '路径已复制' : '复制路径'}
         </button>

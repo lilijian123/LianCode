@@ -340,6 +340,29 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(Store(self.database).settings("ui")["projects"], [str(self.project)])
         self.assertEqual((await self.request("list_tasks"))["tasks"], [renamed["task"]])
 
+    async def test_rejected_selection_keeps_project_and_conversation_together(self):
+        project = str(self.project)
+        await self.request("add_project", path=project)
+        original = (await self.request("new_task", project=project, title="当前"))["task"]
+        added = await self.request("create_project", path=str(self.workspace), name="另一个项目", select=False)
+        self.assertTrue(added["ok"])
+        self.assertEqual((await self.request("workspace"))["current_project"], project)
+        with closing(Store(self.database).connect()) as db, db:
+            db.execute("""CREATE TRIGGER reject_selection BEFORE INSERT ON settings
+                          WHEN NEW.category='selected_conversations' AND NEW.name='@free'
+                          BEGIN SELECT RAISE(ABORT, 'selection rejected'); END""")
+        result = await self.request("select_workspace", project="@free", task=None)
+        self.assertFalse(result["ok"])
+        unchanged = await self.request("workspace")
+        self.assertEqual(unchanged["current_project"], project)
+        self.assertEqual(unchanged["selected_conversations"], {project: original["id"]})
+        with closing(Store(self.database).connect()) as db, db:
+            db.execute("DROP TRIGGER reject_selection")
+        self.assertTrue((await self.request("select_workspace", project="@free", task=None))["ok"])
+        updated = await self.request("workspace")
+        self.assertEqual(updated["current_project"], "@free")
+        self.assertEqual(updated["selected_conversations"], {project: original["id"], "@free": None})
+
     async def test_bridge_reports_storage_failure_and_keeps_accepting_requests(self):
         config = self.workspace / ".harness"
         config.mkdir(exist_ok=True)

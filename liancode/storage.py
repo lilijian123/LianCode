@@ -420,6 +420,14 @@ class Store:
                     (category, name, json.dumps(data, ensure_ascii=False)))
         self._setting_stamps.pop((category, name), None)
 
+    def save_workspace_selection(self, project, task):
+        # The project and its selected conversation must either both change or both stay put.
+        self._query("""INSERT OR REPLACE INTO settings(category, name, body)
+                       VALUES ('ui', 'current_project', ?), ('selected_conversations', ?, ?)""",
+                    (json.dumps(project, ensure_ascii=False), project, json.dumps(task)))
+        self._setting_stamps.pop(("ui", "current_project"), None)
+        self._setting_stamps.pop(("selected_conversations", project), None)
+
     def delete(self, category, name):
         self._query("DELETE FROM settings WHERE category=? AND name=?", (category, name))
         self._setting_stamps.pop((category, name), None)

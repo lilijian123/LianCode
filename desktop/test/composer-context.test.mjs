@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {approvalDiffExcerpt, approvalRejection, attachmentKind, mentionAt, mentionKey, replaceMention} from '../src/composer-context.ts';
+import {approvalDiffExcerpt, approvalRejection, attachmentKind, mentionAt, mentionKey, officePreviewAttachment, replaceMention} from '../src/composer-context.ts';
 import {mergeSessionFrame} from '../src/session.ts';
 
 test('navigates mention options with arrows and inserts the selected reference on Enter', () => {
@@ -17,6 +17,17 @@ test('navigates mention options with arrows and inserts the selected reference o
   assert.deepEqual(replaceMention(prompt, mention, choice),
     {prompt: '请看看  里的实现', caret: 4, attachment: choice});
   assert.equal(mentionAt('name@example.com', 16), null);
+});
+
+test('office follow-up includes only the displayed text, never a local path or the document bytes', () => {
+  const preview = {path: '报告/周报.docx', content: '本周进度', truncated: false, office: {location: '/private/work/报告/周报.docx'}};
+  const text = officePreviewAttachment(preview, []);
+  assert.deepEqual(text, {kind: 'text', name: '周报.docx · 正文', data: '本周进度'});
+  assert.throws(() => officePreviewAttachment(preview, [text]), /已在草稿/);
+  assert.throws(() => officePreviewAttachment(preview, Array(8).fill({kind: 'file', name: 'A'})), /最多/);
+  assert.throws(() => officePreviewAttachment({...preview, truncated: true}, []), /不完整/);
+  assert.throws(() => officePreviewAttachment({...preview, content: '汉'.repeat(22000)}, []), /64 KiB/);
+  assert.throws(() => officePreviewAttachment({...preview, content: '  '}, []), /没有/);
 });
 
 test('pasting a screenshot reports an unsupported model and allows a vision model', () => {

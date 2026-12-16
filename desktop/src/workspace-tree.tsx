@@ -38,8 +38,10 @@ export function WorkspaceTree({workspace, project, task, disabled, select, proje
         <div className="workspace-tree-row" onContextMenu={event => projectMenu(event, path)}>
           <button className={`project-row ${path === project ? 'open' : ''}`} title={path} disabled={disabled}
             aria-expanded={open} onClick={() => {
-              setExpanded(previous => ({...previous, [path]: !open}));
-              if (!open) select(path, workspace.selected_conversations[path] ?? null);
+              // An expanded but inactive project can be selected again after a failed switch.
+              const activate = !open || path !== project;
+              setExpanded(previous => ({...previous, [path]: activate}));
+              if (activate) select(path, workspace.selected_conversations[path] ?? null);
             }}>
             {open ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}<FolderOpen size={16}/><span>{name}</span>
           </button>

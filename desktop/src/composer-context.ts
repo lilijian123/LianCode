@@ -35,6 +35,20 @@ export function attachmentKind(file: Pick<File, 'name' | 'type' | 'size'>, visio
   return file.size > 64 * 1024 ? {error: '拖入的文本文件最多 64 KiB。'} : {kind: 'text' as const};
 }
 
+export function officePreviewAttachment(file: {path: string; content: string; truncated: boolean}, existing: Attachment[]): Attachment {
+  if (!file.content.trim()) throw new Error('没有可引用的正文。');
+  if (file.truncated) throw new Error('预览不完整，请手动选择需要的片段。');
+  if (new TextEncoder().encode(file.content).length > 64 * 1024) {
+    throw new Error('正文超过 64 KiB，请手动选择需要的片段。');
+  }
+  const name = file.path.split(/[\\/]/).at(-1) + ' · 正文';
+  if (existing.some(item => item.kind === 'text' && item.name === name)) {
+    throw new Error('同名正文已在草稿中。更换版本请先移除旧正文。');
+  }
+  if (existing.length >= attachmentLimit) throw new Error('每条消息最多附加 8 项上下文。');
+  return {kind: 'text', name, data: file.content};
+}
+
 export function approvalRejection(approval: Approval, input: string) {
   const feedback = input.trim();
   return feedback ? {op: 'approve', approval_id: approval.approval_id, allow: false, feedback} : null;

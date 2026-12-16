@@ -189,34 +189,49 @@ export function InfoPopover({label, trigger, side, alignEnd, className = '', chi
   </span>;
 }
 
-export function ConfirmDialog({message, cancel, confirm, title = '确认删除', action = '删除'}: {
-  message: string; cancel: () => void; confirm: () => void; title?: string; action?: string;
-}) {
+export function useDialogFocus(cancel: () => void, initial = 'button') {
   const panel = useRef<HTMLElement>(null);
-  const actions = useRef({cancel, confirm});
-  actions.current = {cancel, confirm};
-  const id = useId();
+  const dismiss = useRef(cancel);
+  dismiss.current = cancel;
   useLayoutEffect(() => {
     const previous = document.activeElement;
-    const buttons = [...panel.current!.querySelectorAll('button')];
-    buttons[0].focus();
+    const root = panel.current!;
+    // Ctrl+K can open above an existing slash or mention popover. Esc belongs to the top layer.
+    openLayers.push(root);
+    root.querySelector<HTMLElement>(initial)?.focus({preventScroll: true});
     function keydown(event: globalThis.KeyboardEvent) {
-      if (event.isComposing || event.keyCode === 229) return;
+      if (openLayers.at(-1) !== root || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopImmediatePropagation();
-        actions.current.cancel();
+        dismiss.current();
       } else if (event.key === 'Tab') {
         event.preventDefault();
-        buttons[document.activeElement === buttons[0] ? 1 : 0].focus();
+        // The palette changes its selected result (and tab stop) with every keystroke.
+        const stops = [...root.querySelectorAll<HTMLButtonElement | HTMLInputElement>('button:not(:disabled), input:not(:disabled)')]
+          .filter(element => element.tabIndex >= 0);
+        const current = stops.findIndex(element => element === document.activeElement);
+        stops[nextMenuIndex(stops, current, event.shiftKey ? -1 : 1)]?.focus();
       }
     }
     window.addEventListener('keydown', keydown, true);
     return () => {
       window.removeEventListener('keydown', keydown, true);
-      if (previous instanceof HTMLElement && previous.isConnected) previous.focus();
+      openLayers.splice(openLayers.lastIndexOf(root), 1);
+      if (previous instanceof HTMLElement && previous.isConnected &&
+          (root.contains(document.activeElement) || document.activeElement === document.body)) {
+        previous.focus({preventScroll: true});
+      }
     };
-  }, []);
+  }, [initial]);
+  return panel;
+}
+
+export function ConfirmDialog({message, cancel, confirm, title = '确认删除', action = '删除'}: {
+  message: string; cancel: () => void; confirm: () => void; title?: string; action?: string;
+}) {
+  const panel = useDialogFocus(cancel);
+  const id = useId();
   return createPortal(<div className="modal-backdrop confirm-backdrop" onMouseDown={event => {
     if (event.currentTarget === event.target) cancel();
   }}>

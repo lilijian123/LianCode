@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {officeArtifacts, toolActivitySummary} from '../src/activity-data.ts';
-import {draftFromTask, taskTemplates, scheduleFields} from '../src/everyday-tasks.ts';
+import {draftFromTask, taskTemplates, scheduleFields, starterChoices, conversationTitle} from '../src/everyday-tasks.ts';
 
 test('project and free chat offer different executable tasks', () => {
   assert.deepEqual(taskTemplates.project.map(task => task.id), ['review', 'test', 'guide', 'word', 'slides', 'briefing']);
@@ -26,6 +26,28 @@ test('office starters work in both contexts without overwriting a draft', () => 
     assert.doesNotMatch(prompt, /create_docx|create_pptx/);
     assert.equal(draftFromTask('会议材料', prompt), '会议材料\n\n' + prompt);
   }
+});
+
+test('three contextual starters remain discoverable alongside all other templates', () => {
+  for (const scope of ['project', 'free']) {
+    const {primary, more} = starterChoices(scope);
+    assert.deepEqual(primary.map(item => item.id),
+      scope === 'project' ? ['review', 'test', 'guide'] : ['summary', 'word', 'slides']);
+    assert.deepEqual(new Set([...primary, ...more].map(item => item.id)), new Set(taskTemplates[scope].map(item => item.id)));
+    assert.equal(primary.length + more.length, taskTemplates[scope].length);
+  }
+});
+
+test('a chosen template names its first message but never replaces a custom title or manual opening', () => {
+  const ppt = taskTemplates.free.find(item => item.id === 'slides');
+  const review = taskTemplates.project[0];
+  assert.equal(conversationTitle(ppt.prompt + '\n会议纪要', ppt), '制作 PPT');
+  assert.equal(conversationTitle(review.prompt, review), '检查当前改动');
+  assert.equal(conversationTitle('我的新问题', ppt), '我的新问题');
+  assert.equal(conversationTitle('用户标题\n\n' + ppt.prompt, ppt), '用户标题');
+  assert.equal(conversationTitle('首行\n后文'), '首行');
+  assert.equal(conversationTitle(ppt.prompt, ppt, false), '新建对话');
+  assert.equal(conversationTitle('🎶'.repeat(45)), '🎶'.repeat(40));
 });
 
 test('only completed built-in office receipts yield safe workspace links', () => {

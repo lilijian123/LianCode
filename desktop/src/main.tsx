@@ -3,9 +3,9 @@ import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  AppWindow, ArrowDown, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, Code2, Coins, Database, FolderOpen, FolderPlus, FolderTree, GitCompareArrows,
+  AppWindow, ArrowDown, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, Code2, Coins, Database, FileText, FolderOpen, FolderPlus, FolderTree, GitCompareArrows,
   Layers, MessageCircle, Moon, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Settings, ShieldAlert, ShieldCheck, ShieldQuestion,
-  Square, Sun, Terminal, Trash2, X,
+  ListChecks, NotebookText, Presentation, Square, Sun, Terminal, Trash2, X,
 } from 'lucide-react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -32,7 +32,7 @@ import { DoctorCard } from './doctor-card';
 import { BackgroundWorkBar } from './background-work';
 import type { DoctorReport } from './doctor-card';
 import { codeReferences } from './conversation-content';
-import { attachmentKind, attachmentLimit, mentionAt, mentionKey, replaceMention } from './composer-context';
+import { attachmentKind, attachmentLimit, mentionAt, mentionKey, officePreviewAttachment, replaceMention } from './composer-context';
 import type { Attachment, Mention, Reference } from './composer-context';
 import { WorkspaceEditor } from './workspace-editor';
 import { FREE_PROJECT, WorkspaceTree } from './workspace-tree';
@@ -46,11 +46,17 @@ import type { Pane } from './panels';
 import { buildConversation, commandHints, executionOutcome, mergeSessionFrame } from './session';
 import { compactOutcome, conversationMetrics, conversationModel, sessionSpend, spendingAlerts } from './conversation-metrics';
 import type { CommandExtensions, ProjectDetails, RollbackFile, SessionEvent, SessionFrame, SessionView, Task, Workspace } from './session';
-import {draftFromTask, taskTemplates} from './everyday-tasks';
+import {conversationTitle, draftFromTask, starterChoices, taskTemplates} from './everyday-tasks';
+import type {TaskTemplate} from './everyday-tasks';
+import {draftKey, emptyDraft, reviseDraft, SelectionQueue, transferDraft} from './workspace-drafts';
+import type {Draft, Drafts, Selection} from './workspace-drafts';
 import './styles.css';
 import { useConversationScroll } from './workbench-motion';
 import { useWorkbenchToast, WorkbenchToasts } from './workbench-toast';
 import './workbench-motion.css';
+
+const starterIcons = {review: GitCompareArrows, test: ListChecks, guide: FolderTree, summary: NotebookText,
+  word: FileText, slides: Presentation, plan: ListChecks, polish: Pencil, briefing: Layers};
 
 const errorLabels: Record<string, string> = {
   background_work_inactive: '这个后台任务已结束或不在当前对话中',
@@ -129,7 +135,32 @@ function App() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [project, setProject] = useState('');
   const [task, setTask] = useState<number | null>(null);
-  const [draftModel, setDraftModel] = useState<string>();
+  const selection = useRef(new SelectionQueue());
+  const [switching, setSwitching] = useState(false);
+  const [retrySelection, setRetrySelection] = useState<Selection | null>(null);
+  const [drafts, setDrafts] = useState<Drafts>(new Map());
+  const owner = draftKey(project, task);
+  const {prompt, attachments, model: draftModel, error: attachmentError, reading, template} = drafts.get(owner) ?? emptyDraft;
+
+  function updateDraft(revise: (draft: Draft) => Draft, key = owner) {
+    setDrafts(previous => reviseDraft(previous, key, revise));
+  }
+
+  function setPrompt(value: string | ((previous: string) => string)) {
+    updateDraft(draft => {
+      const prompt = typeof value === 'string' ? value : value(draft.prompt);
+      return {...draft, prompt, template: prompt.trim() ? draft.template : undefined};
+    });
+  }
+
+  function setAttachments(revise: (previous: Attachment[]) => Attachment[]) {
+    updateDraft(draft => ({...draft, attachments: revise(draft.attachments)}));
+  }
+
+  function setAttachmentError(error: string) {
+    updateDraft(draft => ({...draft, error}));
+  }
+
   const [savingModel, setSavingModel] = useState(false);
   const [session, setSession] = useState<SessionView | null>(null);
   const [compactRequest, setCompactRequest] = useState<{task: number; id: string} | null>(null);
@@ -140,9 +171,6 @@ function App() {
   const [startup, setStartup] = useState<Startup>({phase: 'booting'});
   const [startupAttempt, setStartupAttempt] = useState(0);
   const [startupLog, setStartupLog] = useState<ServiceLog[] | null>(null);
-  const [prompt, setPrompt] = useState('');
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [attachmentError, setAttachmentError] = useState('');
   const [mention, setMention] = useState<Mention | null>(null);
   const [contextItems, setContextItems] = useState<Reference[]>([]);
   const [contextIndex, setContextIndex] = useState(0);
@@ -153,7 +181,7 @@ function App() {
   const [editMessage, setEditMessage] = useState<{id: number; prompt: string} | null>(null);
   const [openedFile, setOpenedFile] = useState<FilePreview | null>(null);
   const [pending, setPending] = useState<{task: number; id: string; prompt: string; previousTurns: number} | null>(null);
-  const [requestError, setRequestError] = useState('');
+  const [requestError, setErrorMessage] = useState('');
   const [retryConnection, setRetryConnection] = useState(false);
   const [sidebar, setSidebar] = useState(true);
   const [pane, setPane] = useState<Pane | null>(null);
@@ -172,7 +200,7 @@ function App() {
   const [picker, setPicker] = useState(false);
   const [paletteSkills, setPaletteSkills] = useState<CommandExtensions>({});
   const [rename, setRename] = useState<{id: number; title: string} | null>(null);
-  const [editor, setEditor] = useState<{initial: ProjectDetails; create: boolean} | null>(null);
+  const [editor, setEditor] = useState<{initial: ProjectDetails; create: boolean; bind?: boolean} | null>(null);
   const [workspaceMenu, setWorkspaceMenu] = useState<WorkspaceMenu | null>(null);
   const [workspaceAction, setWorkspaceAction] = useState<WorkspaceAction | null>(null);
   const [moveTarget, setMoveTarget] = useState(FREE_PROJECT);
@@ -186,6 +214,12 @@ function App() {
   watching.current = task;
   const watchingProject = useRef(project);
   watchingProject.current = project;
+
+  function setRequestError(message: string) {
+    setErrorMessage(message);
+    setRetrySelection(null);
+    setRetryConnection(false);
+  }
 
   function showError(error: unknown) {
     setRequestError(error instanceof Error ? error.message : String(error));
@@ -321,7 +355,7 @@ function App() {
   const latestRun = latestRunEvent?.data as {connection?: string} | undefined;
   const modelGroups = useMemo(() => workspace ? modelPickerGroups(workspace) : [], [workspace]);
   const selectableModels = modelGroups.flatMap(group => group.models.map(item => ({...item, name: item.key})));
-  const rememberedModel = task === null ? draftModel : workspace?.conversation_models?.[task];
+  const rememberedModel = draftModel ?? (task === null ? undefined : workspace?.conversation_models?.[task]);
   const aliases = workspace?.model_aliases;
   const model = workspace ? conversationModel(selectableModels, workspace.current_model,
     (rememberedModel && aliases?.[rememberedModel]) || rememberedModel,
@@ -441,7 +475,7 @@ function App() {
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing) return;
-      const dialog = management || settings || rename !== null || editor || workspaceAction || undo || editMessage || openedFile;
+      const dialog = management || settings || rename !== null || editor || workspaceAction || undo || editMessage || openedFile || clearConfirm;
       if ((event.ctrlKey || event.metaKey) && event.key === ',') {
         event.preventDefault();
         if (!event.repeat && workspace && (!dialog || settings && !management)) openSettings();
@@ -454,7 +488,7 @@ function App() {
       }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
         event.preventDefault();
-        if (!event.repeat) setSidebar(value => !value);
+        if (!event.repeat && !dialog && !picker) setSidebar(value => !value);
         return;
       }
       if (event.key === 'Escape') {
@@ -482,7 +516,7 @@ function App() {
         event.preventDefault();
         if (task !== null) setTranscript(value => !value);
       }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n' && project && !submitting) {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n' && project && !submitting && !responding && !savingModel) {
         event.preventDefault();
         void select(project, null);
       }
@@ -490,27 +524,61 @@ function App() {
     document.addEventListener('keydown', shortcut);
     return () => document.removeEventListener('keydown', shortcut);
   }, [commands, management, picker, settings, rename, project, submitting, transcript, task,
-    editor, workspaceAction, workspaceMenu, undo, responding, editMessage, openedFile, workspace, active, connected]);
+    editor, workspaceAction, workspaceMenu, undo, responding, editMessage, openedFile, workspace, active, connected, clearConfirm, savingModel]);
 
-  async function select(nextProject: string, nextTask: number | null) {
-    setRequestError('');
-    setUndo(null);
-    setEditMessage(null);
-    setOpenedFile(null);
-    setAttachments([]);
-    setAttachmentError('');
-    setMention(null);
-    setDraftModel(undefined);
-    setTask(nextTask);
-    setProject(nextProject);
+  async function select(nextProject: string, nextTask: number | null, action?: Selection['action']) {
+    if (submitting || savingModel || (action && (selection.current.busy || reading))) return;
     setPicker(false);
     setWorkspaceMenu(null);
-    setWorkspace(data => data && {...data, current_project: nextProject,
-      selected_conversations: {...data.selected_conversations, [nextProject]: nextTask}});
-    try {
-      await request({op: 'select_workspace', project: nextProject, task: nextTask});
-    } catch (error) {
-      showError(error);
+    setRequestError('');
+    setSwitching(true);
+    const result = await selection.current.submit({project: nextProject, task: nextTask, action}, async target => {
+      try {
+        await request({op: 'select_workspace', project: target.project, task: target.task});
+      } catch (error) {
+        // A dropped acknowledgement is not proof of a failed write. Check before offering a retry.
+        if (error instanceof DesktopRequestError && ['result_unknown', 'desktop_ipc'].includes(error.code)) {
+          const current = await request<Workspace>({op: 'workspace'});
+          if (current.current_project === target.project &&
+              current.selected_conversations[target.project] === target.task) return;
+        }
+        throw error;
+      }
+    });
+    if (!result) return; // An earlier call drains the queue and applies the confirmed selection.
+    setSwitching(false);
+    const confirmed = result.saved.at(-1);
+    if (confirmed) {
+      setWorkspace(data => {
+        if (!data) return data;
+        const selected = {...data.selected_conversations};
+        for (const saved of result.saved) selected[saved.project] = saved.task;
+        return {...data, current_project: confirmed.project, selected_conversations: selected};
+      });
+      if (confirmed.action === 'bind') {
+        const target = draftKey(confirmed.project, null);
+        const {reason} = transferDraft(drafts, owner, target, 'bind');
+        setDrafts(previous => transferDraft(previous, owner, target, 'bind', model).drafts);
+        if (reason === 'moved') notify('已把草稿移到项目新对话');
+        if (reason === 'occupied') notify('项目已有草稿，原草稿仍在自由对话');
+        if (reason === 'scoped') notify('原草稿含会话引用，已保留在自由对话');
+      } else if (confirmed.action === 'clear') {
+        setDoctorReports(previous => previous.filter(item => item.task !== null || item.project !== project));
+        updateDraft(draft => draft.prompt.trim() === '/clear' ? emptyDraft : draft);
+      }
+      setUndo(null);
+      setEditMessage(null);
+      setOpenedFile(null);
+      setMention(null);
+      setCommands(null);
+      history.current = null;
+      setTask(confirmed.task);
+      setProject(confirmed.project);
+      if (confirmed.task === null) requestAnimationFrame(() => composer.current?.focus({preventScroll: true}));
+    }
+    if (result.failed) {
+      showError(result.failed.error);
+      setRetrySelection(result.failed.target);
     }
   }
 
@@ -542,11 +610,7 @@ function App() {
 
   function clearConversation() {
     setClearConfirm(false);
-    setDoctorReports(previous => previous.filter(item => item.task !== null || item.project !== project));
-    setPrompt(previous => previous.trim() === '/clear' ? '' : previous);
-    history.current = null;
-    void select(project, null);
-    composer.current?.focus();
+    void select(project, null, 'clear');
   }
 
   async function runDoctor() {
@@ -575,12 +639,10 @@ function App() {
   const projectChoices = project === FREE_PROJECT ? [
     ...(workspace?.projects ?? []).map(path => ({
       value: path, label: projectName(path), icon: <FolderOpen size={15}/>,
-      run: () => {
-        void select(path, null);
-        window.requestAnimationFrame(() => composer.current?.focus());
-      },
+      run: () => void select(path, null, 'bind'),
     })),
-    {value: '', label: '添加项目', icon: <FolderPlus size={15}/>, run: addProject},
+    {value: '', label: '添加项目', icon: <FolderPlus size={15}/>,
+      run: () => setEditor({create: true, bind: true, initial: {name: '', path: '', sources: []}})},
   ] : [];
 
   async function initializeWorkspace(free: boolean) {
@@ -646,10 +708,10 @@ function App() {
 
   async function saveProject(value: ProjectDetails) {
     if (editor?.create) {
-      const {project: added} = await request<{project: string}>({op: 'create_project', path: value.path, name: value.name});
+      const {project: added} = await request<{project: string}>({op: 'create_project', path: value.path, name: value.name, select: false});
       const data = await request<Workspace>({op: 'workspace'});
       setWorkspace(data);
-      await select(added, data.selected_conversations[added] ?? null);
+      await select(added, editor.bind ? null : data.selected_conversations[added] ?? null, editor.bind ? 'bind' : undefined);
     } else {
       await request({op: 'update_project', project: value.path, name: value.name, sources: value.sources});
       setWorkspace(await request<Workspace>({op: 'workspace'}));
@@ -660,6 +722,7 @@ function App() {
   function openWorkspaceMenu(event: ReactMouseEvent, path: string, item?: Task) {
     event.preventDefault();
     event.stopPropagation();
+    if (selection.current.busy || submitting || savingModel || responding) return;
     const rect = event.currentTarget.getBoundingClientRect();
     workspaceMenuAnchor.current = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget
       : event.currentTarget.querySelector('button');
@@ -673,14 +736,36 @@ function App() {
     setResponding(true);
     try {
       const {kind, project: path, task: target} = workspaceAction;
+      const affected = workspace?.tasks.filter(item => kind === 'delete-project' ? item.project === path : item.id === target) ?? [];
+      if (affected.some(item => drafts.get(draftKey(path, item.id))?.reading) ||
+          (kind === 'delete-project' && drafts.get(draftKey(path, null))?.reading)) {
+        throw new Error('附件正在读取，请稍后重试');
+      }
       if (kind === 'move') await request({op: 'move_task', project: moveTarget, task: target});
       else if (kind === 'delete') await request({op: 'delete_task', task: target});
       else await request({op: 'delete_project', project: path});
+      setDrafts(previous => {
+        let next = previous;
+        for (const item of affected) {
+          const from = draftKey(path, item.id);
+          if (!next.has(from)) continue;
+          if (kind === 'delete') next = reviseDraft(next, from, () => emptyDraft);
+          else next = transferDraft(next, from, draftKey(kind === 'move' ? moveTarget : FREE_PROJECT, item.id), 'move').drafts;
+        }
+        return kind === 'delete-project' ? reviseDraft(next, draftKey(path, null), () => emptyDraft) : next;
+      });
       const updated = await request<Workspace>({op: 'workspace'});
       setWorkspace(updated);
-      if (kind === 'move' && target === task) await select(moveTarget, task);
-      else if (kind === 'delete' && target === task) await select(project, null);
-      else if (kind === 'delete-project' && path === project) await select(FREE_PROJECT, task);
+      if (target === task || (kind === 'delete-project' && path === project)) {
+        // The previous owner no longer exists. Use the service fallback even if reselecting fails.
+        const fallback = updated.current_project ?? FREE_PROJECT;
+        setProject(fallback);
+        setTask(updated.selected_conversations[fallback] ?? null);
+        setCommands(null);
+        setMention(null);
+        if (kind === 'move') await select(moveTarget, task);
+        else if (kind === 'delete-project' && task !== null) await select(FREE_PROJECT, task);
+      }
       setWorkspaceAction(null);
     } catch (error) {
       showError(error);
@@ -708,7 +793,8 @@ function App() {
   }
 
   async function attachFiles(files: File[]) {
-    setAttachmentError('');
+    if (reading || submitting || selection.current.busy) return;
+    updateDraft(draft => ({...draft, reading: true, error: ''}));
     const added: Attachment[] = [];
     for (const file of files) {
       if (attachments.length + added.length >= attachmentLimit) {
@@ -733,14 +819,15 @@ function App() {
         setAttachmentError(`无法读取 ${file.name}。请使用 UTF-8 文本文件或支持的图片。`);
       }
     }
-    if (added.length) {
-      setAttachments(previous => [...previous, ...added].slice(0, attachmentLimit));
-      setMention(null);
-    }
+    // The file reader may finish after navigation. Its closure still owns the original key.
+    updateDraft(draft => ({...draft, reading: false,
+      attachments: [...draft.attachments, ...added].slice(0, attachmentLimit)}));
+    if (added.length && watching.current === task && watchingProject.current === project) setMention(null);
   }
 
   async function send(input = prompt, direct?: {name: string; arguments: Record<string, unknown>},
                       includeAttachments = false, activeMode = 'queue', compact = false) {
+    if (selection.current.busy || switching || reading || (task !== null && !currentSession)) return false;
     const commandText = !direct ? input.trim() : '';
     if (connected && (commandText === '/doctor' || commandText === '/clear')) {
       setCommands(null);
@@ -775,6 +862,7 @@ function App() {
     setRequestError('');
     setSubmitting(true);
     let destination = task;
+    let sentOwner = owner;
     const id = crypto.randomUUID();
     try {
       if (active && destination !== null) {
@@ -785,9 +873,12 @@ function App() {
         return true;
       }
       if (destination === null) {
-        const title = preferences?.auto_title === false ? '新建对话' : Array.from(text.split('\n')[0]).slice(0, 40).join('');
+        const title = conversationTitle(text, includeAttachments ? template : undefined, preferences?.auto_title);
         const {task: created} = await request<{task: Task}>({op: 'new_task', project, title});
         destination = created.id;
+        sentOwner = draftKey(created.project, created.id);
+        const to = sentOwner;
+        if (includeAttachments) setDrafts(previous => transferDraft(previous, owner, to, 'create').drafts);
         setWorkspace(data => data && {...data, tasks: [created, ...data.tasks],
           conversation_models: {...data.conversation_models, [created.id]: model},
           selected_conversations: {...data.selected_conversations, [project]: created.id}});
@@ -798,11 +889,16 @@ function App() {
       await request({op: 'submit', task: destination, prompt: text, model, permission_mode: permissionMode,
         ...(direct && {direct}), ...(included.length > 0 && {attachments: included}), request_id: id});
       if (watching.current === destination) returnToTail();
-      if (!direct && !compact) {
+      if (!direct && !compact && includeAttachments) {
         history.current = null;
-        setPrompt(previous => previous.trim() === text ? '' : previous);
+        updateDraft(draft => ({
+          ...draft,
+          prompt: draft.prompt.trim() === text ? '' : draft.prompt,
+          template: draft.prompt.trim() === text ? undefined : draft.template,
+          attachments: draft.attachments.filter(item => !included.includes(item)),
+          error: '',
+        }), sentOwner);
       }
-      if (included.length) setAttachments(previous => previous.filter(item => !included.includes(item)));
       if (direct) setManagement(null);
       return true;
     } catch (error) {
@@ -828,7 +924,7 @@ function App() {
   }
 
   async function branch(messageId: number, mode: 'fork' | 'regenerate' | 'edit', text?: string) {
-    if (task === null) return;
+    if (task === null || selection.current.busy) return;
     setRequestError('');
     setResponding(true);
     try {
@@ -842,8 +938,8 @@ function App() {
       setProject(created.project);
       setTask(created.id);
       setEditMessage(null);
-      setAttachments([]);
       setMention(null);
+      setCommands(null);
       if (result.prompt) {
         const id = crypto.randomUUID();
         setPending({task: created.id, id, prompt: result.prompt, previousTurns: -1});
@@ -852,7 +948,8 @@ function App() {
             permission_mode: permissionMode});
         } catch (error) {
           setPending(previous => previous?.id === id ? null : previous);
-          setPrompt(result.prompt);
+          const prompt = result.prompt;
+          updateDraft(draft => ({...draft, prompt}), draftKey(created.project, created.id));
           throw error;
         }
       }
@@ -936,13 +1033,12 @@ function App() {
     const data = await request<Workspace>({op: 'workspace'});
     setWorkspace(previous => previous && {...previous, models: data.models, model_catalog: data.model_catalog, current_model: data.current_model,
       has_usable_model: data.has_usable_model, model_aliases: data.model_aliases});
-    if (task === null) setDraftModel(previous => data.models.some(item => item.name === previous) ? previous : undefined);
   }
 
   async function changeModel(value: string) {
-    if (value === model) return;
+    if (value === model || selection.current.busy) return;
     if (task === null) {
-      setDraftModel(value);
+      updateDraft(draft => ({...draft, model: value}));
       notify('模型已切换');
       return;
     }
@@ -951,6 +1047,7 @@ function App() {
       await request({op: 'set_task_model', task, model: value});
       setWorkspace(previous => previous && {...previous,
         conversation_models: {...previous.conversation_models, [task]: value}});
+      updateDraft(draft => ({...draft, model: value}));
       notify('模型已切换');
     } catch (error) {
       showError(error);
@@ -970,9 +1067,14 @@ function App() {
     }
   }
 
-  const taskStarters = project ? taskTemplates[project === FREE_PROJECT ? 'free' : 'project'] : [];
-  function insertTaskDraft(text: string) {
-    setPrompt(previous => draftFromTask(previous, text));
+  const scope = project === FREE_PROJECT ? 'free' : 'project';
+  const taskStarters = project ? taskTemplates[scope] : [];
+  const {primary, more} = starterChoices(scope);
+  const hasDraft = Boolean(prompt.trim() || attachments.length);
+
+  function insertTaskDraft(item: TaskTemplate) {
+    updateDraft(draft => ({...draft, prompt: draftFromTask(draft.prompt, item.prompt),
+      template: draft.prompt.trim() ? draft.template : item}));
     setCommands(null);
     setMention(null);
     history.current = null;
@@ -995,11 +1097,11 @@ function App() {
   const hintIndex = Math.min(commandIndex, hints.length - 1);
   const palette: Command[] = picker && workspace ? [
     ...(project && !submitting ? [{id: 'new', label: '新建对话', detail: 'Ctrl/Cmd + N',
-      run: () => {void select(project, null); composer.current?.focus();}}] : []),
+      run: () => void select(project, null)}] : []),
     {id: 'settings', label: '打开设置', run: () => openSettings()},
     {id: 'sidebar', label: '切换侧栏', detail: 'Ctrl/Cmd + B', run: () => setSidebar(value => !value)},
     ...(!setup ? taskStarters.map(item => ({id: 'starter:' + item.id, label: item.title,
-      detail: '常用任务 · ' + item.detail, run: () => insertTaskDraft(item.prompt)})) : []),
+      detail: '常用任务 · ' + item.detail, run: () => insertTaskDraft(item)})) : []),
     ...sections.map(([id, label]) => ({id: `management:${id}`, label: `打开${label}`, run: () => setManagement(id)})),
     ...(project && project !== FREE_PROJECT ? [{id: 'files', label: '打开项目文件树',
       run: () => setPane('files')}] : []),
@@ -1058,7 +1160,7 @@ function App() {
         <span className="brand-icon"><Code2 size={19} strokeWidth={2.1}/></span><span>LianCode</span>
         <button className="icon-button" title="收起侧栏 (Ctrl+B)" aria-label="收起侧栏" aria-keyshortcuts="Control+B" onClick={() => setSidebar(false)}><PanelLeftClose size={17}/></button>
       </div>
-      <button className="new-chat" disabled={!project || submitting} onClick={() => {void select(project, null); composer.current?.focus();}}>
+      <button className="new-chat" disabled={!project || submitting || savingModel || responding} onClick={() => void select(project, null)}>
         <Plus size={17}/> 新建对话 <kbd>Ctrl N</kbd>
       </button>
       <nav className="tree">
@@ -1066,10 +1168,10 @@ function App() {
           <h2>项目</h2>
           <button className="icon-button" aria-label="打开命令面板" title="命令面板 (Ctrl/Cmd+K)"
             aria-keyshortcuts="Control+K Meta+K" onClick={() => setPicker(true)}><Search size={15}/></button>
-          <button className="icon-button" aria-label="添加项目" title="添加项目" disabled={!workspace || submitting} onClick={() => void addProject()}><FolderPlus size={16}/></button>
+          <button className="icon-button" aria-label="添加项目" title="添加项目" disabled={!workspace || submitting || switching || savingModel} onClick={() => void addProject()}><FolderPlus size={16}/></button>
         </div>
-        {workspace && <WorkspaceTree workspace={workspace} project={project} task={task} disabled={submitting}
-          select={(path, id) => {void select(path, id); if (id === null) composer.current?.focus();}}
+        {workspace && <WorkspaceTree workspace={workspace} project={project} task={task} disabled={submitting || savingModel || responding}
+          select={(path, id) => void select(path, id)}
           projectMenu={openWorkspaceMenu} taskMenu={(event, item) => openWorkspaceMenu(event, item.project, item)}/>}
       </nav>
       <div className="sidebar-footer">
@@ -1127,12 +1229,14 @@ function App() {
         }}>
         {setup && <Onboarding modelReady={modelReady} projectReady={projectReady}
           pick={() => initializeWorkspace(false)} free={() => initializeWorkspace(true)} openModels={() => openSettings('providers')}/>}
-        {empty && !setup && (task === null || currentSession) && <section className="welcome conversation-welcome">
+        {empty && !setup && (task === null || currentSession) && <section className="welcome conversation-welcome" data-draft={hasDraft}>
           {project === FREE_PROJECT ? <>
             <img className="conversation-welcome-icon" src={startupIcon} alt=""/>
             <h1>今天想处理什么？</h1>
-            <p>自由对话 · 不绑定项目</p>
-            <DropdownMenu label="绑定项目" trigger={<><FolderPlus size={15}/>绑定项目</>} items={projectChoices}/>
+            <div className="welcome-scope">自由对话
+              <DropdownMenu label="绑定项目" disabled={switching || reading || submitting || savingModel}
+                trigger={<><FolderPlus size={14}/>绑定项目</>} items={projectChoices}/>
+            </div>
           </> : project ? <>
             <span className="conversation-welcome-icon" aria-hidden="true"><FolderOpen size={23}/></span>
             <h1>你想在 <strong>{projectName(project)}</strong> 中构建什么？</h1>
@@ -1144,14 +1248,25 @@ function App() {
             {workspace && <button type="button" className="primary-button" onClick={addProject}><FolderPlus size={16}/> 添加项目</button>}
           </>}
           {project && <div className="task-starters" aria-label="常用任务">
-            <div className="task-starters-heading"><strong>常用任务</strong><span>填入草稿，不会自动发送</span></div>
-            <div className="starter-prompts">
-              {taskStarters.map(item =>
-                <button key={item.id} type="button" onClick={() => insertTaskDraft(item.prompt)}>
-                  <strong>{item.title}</strong>
-                  <span>{item.detail}</span>
-                </button>)}
+            <div className="task-starters-heading">
+              {!hasDraft && <strong>常用任务</strong>}
+              <DropdownMenu key={owner} label={hasDraft ? '全部模板' : '更多模板'} alignEnd={!hasDraft}
+                trigger={<>{hasDraft ? '全部模板' : '更多模板'}<ChevronDown size={13}/></>}
+                items={(hasDraft ? taskStarters : more).map(item => {
+                  const Icon = starterIcons[item.id];
+                  return {value: item.id, label: item.title, detail: item.detail, icon: <Icon size={15}/>,
+                    run: () => insertTaskDraft(item)};
+                })}/>
             </div>
+            {!hasDraft && <div className="starter-prompts">
+              {primary.map(item => {
+                const Icon = starterIcons[item.id];
+                return <button key={item.id} type="button" onClick={() => insertTaskDraft(item)} title={item.detail}>
+                  <strong><Icon size={15}/>{item.title}</strong>
+                  <span>{item.detail}</span>
+                </button>;
+              })}
+            </div>}
           </div>}
           {project && !model && <button type="button" className="primary-button" onClick={() => openSettings('providers')}><Settings size={16}/> 配置模型</button>}
         </section>}
@@ -1248,7 +1363,9 @@ function App() {
           </div>}
           {requestError && <div className="alert" role="alert"><CircleAlert size={15}/>
             <span>{requestError}</span>
-            {workspace && retryConnection && <button className="secondary-button" onClick={() => {
+            {retrySelection && <button type="button" className="secondary-button" disabled={switching || submitting || reading || savingModel}
+              onClick={() => void select(retrySelection.project, retrySelection.task, retrySelection.action)}>重试切换</button>}
+            {workspace && retryConnection && !retrySelection && <button className="secondary-button" onClick={() => {
               void request<Workspace>({op: 'workspace'}).then(data => {
                 setWorkspace(data);
                 window.dispatchEvent(new Event('liancode-reconnect'));
@@ -1297,6 +1414,7 @@ function App() {
                   onClick={() => setAttachments(previous => previous.filter((_, position) => index !== position))}><X size={13}/></button>
               </li>)}
             </ul>}
+            {reading && <p className="muted" role="status">正在读取附件…</p>}
             {attachmentError && <p className="attachment-error" role="status">{attachmentError}</p>}
             <textarea aria-label="消息" placeholder={active ? '输入补充说明，回车加入下一轮…'
               : setup || !project ? '输入 /doctor 检查环境…' : '输入消息，@ 引用…'} rows={1} ref={composer}
@@ -1379,8 +1497,8 @@ function App() {
             <div className="composer-toolbar">
               <button ref={commandTrigger} type="button" className="icon-button" aria-label="可用指令" title="可用指令"
                 disabled={!connected} aria-expanded={commands !== null} onClick={() => void openCommands()}><Terminal size={16}/></button>
-              {modelGroups.length ? <ModelPicker groups={modelGroups} value={model}
-                disabled={submitting || active || savingModel} onChange={value => void changeModel(value)}
+              {modelGroups.length ? <ModelPicker key={owner} groups={modelGroups} value={model}
+                disabled={submitting || active || savingModel || switching} onChange={value => void changeModel(value)}
                 onOpen={() => void refreshModels().catch(showError)}/>
                 : <button className="model-select overlay-trigger" type="button" disabled={!workspace} onClick={() => openSettings('providers')}>
                   <Code2 size={15}/> 选择模型 <ChevronDown size={13}/></button>}
@@ -1397,12 +1515,13 @@ function App() {
               <span className="composer-spacer"/>
               {active && <>
                 <button type="submit" className="secondary-button" aria-label="加入下一轮"
-                  disabled={!connected || !prompt.trim() || submitting}>排队</button>
-                <button type="button" className="secondary-button" disabled={!connected || !prompt.trim() || submitting}
+                  disabled={!connected || !prompt.trim() || submitting || switching || reading}>排队</button>
+                <button type="button" className="secondary-button" disabled={!connected || !prompt.trim() || submitting || switching || reading}
                   onClick={() => void send(prompt, undefined, true, 'steer')}>转向</button>
               </>}
               <button type={active ? 'button' : 'submit'} className="send-button" data-running={active}
-                disabled={!connected || (active ? responding : localInput ? Boolean(doctorPending && prompt.trim() === '/doctor') :
+                disabled={!connected || switching || reading || (task !== null && !currentSession) ||
+                  (active ? responding : localInput ? Boolean(doctorPending && prompt.trim() === '/doctor') :
                   setup || !project || !model || (!prompt.trim() && !attachments.length) || submitting || savingModel)}
                 aria-label={active ? '停止执行' : '发送消息'} title={active ? '停止执行' : '发送消息 (Enter)'}
                 onClick={active ? () => void command({op: 'stop'}) : undefined}>
@@ -1413,7 +1532,7 @@ function App() {
           </form>
           <footer className="compose-status compact-status">
             <span role="status" title={connected ? status : '正在重连本地服务'}><i className={active && connected ? 'live' : ''}/>
-              {!connected ? '重连中' : active && !approval ? '运行中' : status}</span>
+              {!connected ? '重连中' : switching ? '切换中' : active && !approval ? '运行中' : status}</span>
             {task !== null && <button className="icon-button" type="button" aria-expanded={transcript} aria-controls="live-tool-panel" aria-keyshortcuts="Control+T"
               aria-label="实时工具详情" title="实时工具详情 (Ctrl+T)" onClick={() => setTranscript(!transcript)}><Terminal size={14}/></button>}
             {selectedModel && <>
@@ -1447,7 +1566,7 @@ function App() {
               <span className="workspace-location-path" title={projectPath}>{projectPath}</span>
               {sourceCount > 0 && <span className="workspace-location-sources">+{sourceCount} 个附加源</span>}
             </span> : project === FREE_PROJECT && <DropdownMenu label="未绑定项目目录"
-              trigger={<><FolderOpen size={13} aria-hidden="true"/>未绑定项目目录</>} items={projectChoices}
+              disabled={switching || reading || submitting || savingModel} trigger={<><FolderOpen size={13} aria-hidden="true"/>未绑定项目目录</>} items={projectChoices}
               side="up" alignEnd className="workspace-location"/>}
           </footer>
         </div>
@@ -1516,6 +1635,14 @@ function App() {
       </footer>
     </form></div>}
     {openedFile && <FilePreviewDialog key={openedFile.path} file={openedFile} agent={changes.get(openedFile.path)}
+      quote={switching || reading || submitting ? undefined : () => {
+        const quote = officePreviewAttachment(openedFile, attachments);
+        updateDraft(draft => ({...draft, attachments: [...draft.attachments, quote], error: ''}));
+        setOpenedFile(null);
+        setMention(null);
+        notify('已附加正文，尚未发送');
+        requestAnimationFrame(() => composer.current?.focus());
+      }}
       close={() => setOpenedFile(null)} open={project === FREE_PROJECT && !openedFile.office ? undefined : async editor => {
         await request({op: 'project_file_open', project, task, path: openedFile.path, editor});
       }}/>}
@@ -1541,7 +1668,8 @@ function App() {
       {workspaceAction.kind === 'move' ? <div className="select-field">目标<SelectMenu label="移动目标" value={moveTarget}
         options={[{value: FREE_PROJECT, label: '自由对话'}, ...(workspace?.projects ?? []).map(path => ({value: path, label: projectName(path)}))]}
         onChange={setMoveTarget}/></div> : <p className="muted">{workspaceAction.kind === 'delete-project'
-          ? '项目下的对话将移到自由对话，本地文件保留。' : '对话将从列表移除，历史日志保留在本机。'}</p>}
+          ? '对话将移到自由对话，未创建会话的新草稿会移除。本地文件保留。' : '对话及草稿将从列表移除，历史日志保留在本机。'}</p>}
+      {workspaceAction.kind !== 'delete' && <p className="muted">移动后，草稿中的项目文件、目录及 Git 引用需重新添加。</p>}
       {requestError && <p className="feedback" role="alert">{requestError}</p>}
       <footer className="modal-actions"><button className="secondary-button" type="button" onClick={() => setWorkspaceAction(null)}>取消</button>
         <button className="primary-button" disabled={responding || (workspaceAction.kind === 'move' && moveTarget === workspaceAction.project)}>确认</button></footer>

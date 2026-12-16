@@ -162,7 +162,7 @@ p, h1, h2 {margin: 0;}
 .topbar-actions {display: flex; align-items: center; gap: 6px; flex: none;}
 
 .conversation {overflow-x: hidden; overflow-y: auto; flex: 1; min-height: 0; scrollbar-gutter: stable both-edges;}
-.conversation.empty {display: grid; place-items: center;}
+.conversation.empty {display: grid; place-items: safe center; container: welcome / size;}
 .welcome {
   align-self: center;
   text-align: center;
@@ -184,7 +184,7 @@ p, h1, h2 {margin: 0;}
 }
 .welcome h1 {font-size: clamp(24px, 3vw, 31px); line-height: 1.35; letter-spacing: -.04em; font-weight: 650;}
 .welcome p {color: var(--muted); font-size: 14px; line-height: 1.75; margin: 11px 0 21px;}
-.conversation-welcome {width: min(100%, 620px); max-width: none; min-width: 0; margin: 0;}
+.conversation-welcome {width: min(100%, 660px); max-width: none; min-width: 0; margin: 0; align-self: safe center;}
 .conversation-welcome-icon {
   display: inline-grid;
   place-items: center;
@@ -200,10 +200,14 @@ p, h1, h2 {margin: 0;}
 .conversation-welcome h1 strong {color: var(--text); font-weight: 750;}
 .conversation-welcome p {margin: 6px 0 14px; font-size: 12px;}
 .welcome-project-path {overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}
-.task-starters {margin: 18px auto; text-align: left;}
-.task-starters-heading {display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin-bottom: 8px; font-size: 12px;}
-.task-starters-heading span {color: var(--muted);}
-.starter-prompts {display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 153px), 1fr)); gap: 8px;}
+.welcome-scope {display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 12px;}
+.welcome-scope .overlay-trigger {color: var(--accent);}
+.task-starters {margin: 22px auto 0; text-align: left;}
+.task-starters-heading {display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 7px; font-size: 12px; color: var(--muted);}
+.conversation-welcome[data-draft=true] .task-starters {margin-top: 12px;}
+.conversation-welcome[data-draft=true] .task-starters-heading {justify-content: center; margin-bottom: 0;}
+.conversation-welcome[data-draft=true] .overlay-trigger {border-color: var(--border-subtle);}
+.starter-prompts {display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px;}
 .starter-prompts button {
   display: grid;
   gap: 4px;
@@ -215,9 +219,28 @@ p, h1, h2 {margin: 0;}
   color: var(--text);
   text-align: left;
 }
-.starter-prompts button strong {font-size: 13px;}
+.starter-prompts button strong {display: flex; gap: 7px; align-items: center; font-size: 13px; font-weight: 600;}
+.starter-prompts button svg {color: var(--accent);}
 .starter-prompts button span {font-size: 12px; color: var(--muted);}
-.starter-prompts button:hover {background: var(--bg-hover);}
+.starter-prompts button:hover {background: var(--bg-hover); border-color: var(--border-accent);}
+@container welcome (max-width: 550px) {
+  .starter-prompts {gap: 6px;}
+  .starter-prompts button {padding: 10px 4px;}
+  .starter-prompts button strong {justify-content: center; gap: 5px; font-size: 12px;}
+  .starter-prompts button span {display: none;}
+}
+@container welcome (max-height: 360px) {
+  .conversation-welcome {padding-block: 10px;}
+  .conversation-welcome-icon {width: 36px; height: 36px; padding: 6px; margin-bottom: 8px;}
+  .conversation-welcome h1 {font-size: 22px; max-height: 2.7em; overflow: hidden;}
+  .conversation-welcome p {margin: 4px 0;}
+  .task-starters {margin-top: 14px;}
+}
+@container welcome (max-height: 225px) {
+  .conversation-welcome-icon, .starter-prompts button span {display: none;}
+  .conversation-welcome h1 {font-size: 19px; white-space: nowrap; text-overflow: ellipsis;}
+  .task-starters {margin-top: 6px;}
+}
 .starter-prompts button:focus-visible {outline: 2px solid var(--accent); outline-offset: 2px;}
 .onboarding {width: min(100%, 470px); max-width: none; margin: 0;}
 .onboarding h1 {margin: 0 0 18px;}
@@ -330,6 +353,19 @@ p, h1, h2 {margin: 0;}
   padding: 5px 7px;
 }
 .composer:focus-within {border-color: var(--accent);}
+.main:has(.conversation-welcome) .composer {
+  border-radius: 14px;
+  padding: 9px 10px 7px;
+  box-shadow: 0 3px 12px color-mix(in srgb, var(--text) 4%, transparent);
+}
+.main:has(.conversation-welcome) .composer:focus-within {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 9%, transparent);
+}
+.main:has(.conversation-welcome) .composer textarea {min-height: clamp(50px, 8vh, 80px);}
+@media (min-height: 650px) {
+  .main:has(.conversation-welcome) .conversation-welcome {align-self: safe end; padding-bottom: 26px;}
+  .main:has(.conversation-welcome) .compose-area {padding-bottom: clamp(0px, 50vh - 270px, 26vh);}
+}
 .composer textarea {
   display: block;
   field-sizing: content;
@@ -348,7 +384,8 @@ p, h1, h2 {margin: 0;}
 .composer-toolbar > button, .composer-toolbar > .overlay-control:not(.model-select) {flex: none;}
 .composer-toolbar > .secondary-button {min-height: 26px; padding: 3px 6px; font-size: 11px;}
 .composer-spacer {flex: 1 1 0;}
-.attachment-chips {display: flex; flex-wrap: wrap; gap: 6px; list-style: none; padding: 0; margin: 0 0 7px;}
+.attachment-chips {display: flex; flex-wrap: wrap; gap: 6px; list-style: none; padding: 0; margin: 0 0 7px;
+  max-height: 64px; overflow-y: auto;}
 .attachment-chips li {display: flex; align-items: center; gap: 4px; max-width: 100%; padding-left: 8px;
   border: 1px solid var(--border-focus); border-radius: 7px; background: var(--bg-active); color: var(--text); font-size: 12px;}
 .attachment-chips li span {overflow: hidden; text-overflow: ellipsis; white-space: nowrap;}

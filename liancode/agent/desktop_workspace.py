@@ -113,8 +113,7 @@ class DesktopWorkspace:
         return str(path)
 
     def _select(self, project, task):
-        self.store.save("ui", "current_project", project)
-        self.store.save("selected_conversations", project, task)
+        self.store.save_workspace_selection(project, task)
 
     def register_branch(self, original, branch):
         state = self._load()
@@ -159,7 +158,8 @@ class DesktopWorkspace:
                 legacy = self.store.settings("ui").get("projects", [])
                 if project not in legacy:
                     self.store.save("ui", "projects", [*legacy, project])
-                self.store.save("ui", "current_project", project)
+                if request.get("select", True) is not False:
+                    self.store.save("ui", "current_project", project)
                 return {"ok": True, "project": project}
             if operation == "rename_task":
                 title = _title(request.get("title"))
