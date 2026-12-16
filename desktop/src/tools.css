@@ -24,6 +24,15 @@
 .tools-actions, .tools-inline {display: flex; align-items: center; flex-wrap: wrap; gap: 6px;}
 .tools-inline > :is(input, .select-control, .select-field, label) {flex: 1 1 125px; min-width: 0;}
 .tools-error {margin: 0 0 9px; color: var(--alert); overflow-wrap: anywhere;}
+.schedule-preview, .schedule-facts {display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; font-size: 13px;}
+.schedule-preview {padding: 7px 9px; border-radius: 6px; background: var(--bg-active); color: var(--muted);}
+.schedule-preview time {color: var(--accent); font-weight: 600; font-variant-numeric: tabular-nums;}
+.schedule-preview .tools-error {margin: 0;}
+.schedule-facts {margin: 8px 0; column-gap: 32px;}
+.schedule-facts > div {display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 9px;}
+.schedule-facts dt {color: var(--muted); font-size: 12px;}
+.schedule-facts dd {margin: 0; font-variant-numeric: tabular-nums;}
+.schedule-facts + details > :not(summary) {margin-top: 7px;}
 @media (max-width: 580px) {
   .tools-layout {grid-template-columns: minmax(0, 1fr);}
   .tools-list {max-height: 145px;}

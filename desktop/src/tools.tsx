@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 import { toolStatus } from './panels';
@@ -9,6 +9,8 @@ import {EditAction, Help, SearchToggle} from './compact-controls';
 import type { SessionEvent } from './session';
 import {scheduleFields} from './everyday-tasks';
 import type {ScheduleMode} from './everyday-tasks';
+import {localScheduleTime, scheduleSummary} from './schedule-display';
+import type {ScheduleTiming} from './schedule-display';
 import './tools.css';
 
 type View = 'catalog' | 'results' | 'automation';
@@ -20,11 +22,14 @@ type ToolResult = {id: string; name: string; status: string; source?: string; du
 type Direct = {name: string; arguments: Record<string, unknown>};
 type Request = <T extends object = object>(operation: Record<string, unknown>) => Promise<T>;
 type Submit = (prompt: string, direct?: Direct) => Promise<void | boolean>;
+type SchedulePreview = {next_run: string; cron_enabled: boolean};
+type PreviewSchedule = (expression: string) => Promise<SchedulePreview>;
 type Automation = {
   todos: {content: string; status: string}[];
   tasks: {id: string; subject: string; description: string; status: string; owner: string | null; waiting_for: string[]}[];
-  schedules: {id: string; label: string; expression: string; payload: string; status: string; missed: number;
-    detail?: string; one_shot: boolean}[];
+  cron_enabled?: boolean;
+  schedules: (ScheduleTiming & {id: string; label: string; expression: string; payload: string; missed: number;
+    detail?: string; last_fired?: string; last_missed?: string})[];
   jobs: {id: string; label: string; result: string; status: string}[];
   goal: {status: string; condition?: string; evaluations?: number; reason?: string};
   teams: {name: string; role: string; status: string; plan: string; history: {detail: string}[]}[];
@@ -59,6 +64,10 @@ export function ToolsPanel({view, project, task, model, active, events, request,
   const [error, setError] = useState('');
   const [working, setWorking] = useState(false);
   const [revision, setRevision] = useState(0);
+  const refresh = useCallback(() => setRevision(value => value + 1), []);
+  const previewSchedule = useCallback<PreviewSchedule>(expression => request<SchedulePreview>({
+    op: 'automation', project, task, preview_expression: expression,
+  }), [request, project, task]);
   const results = events.filter(event => event.kind === 'tool_finished').toReversed();
   const tool = tools.find(row => row.name === selected);
   const remote = tool?.source.startsWith('MCP/');
@@ -138,7 +147,7 @@ export function ToolsPanel({view, project, task, model, active, events, request,
         <h2>{titles[view]}</h2>
         <div className="tools-actions">
           {view !== 'results' && <button className="icon-button" title="刷新" aria-label="刷新"
-            onClick={() => setRevision(value => value + 1)}><RefreshCw size={16}/></button>}
+            onClick={refresh}><RefreshCw size={16}/></button>}
           <button className="icon-button" title="关闭" aria-label="关闭" onClick={close}><X size={18}/></button>
         </div>
       </header>
@@ -185,63 +194,121 @@ export function ToolsPanel({view, project, task, model, active, events, request,
         })}</div> : <p className="muted">当前对话还没有工具执行结果。</p>)}
       {view === 'automation' && (task === null ? <p className="muted">请选择一个对话。</p> : automation &&
         <AutomationPanel data={automation} model={model} working={working} active={active}
+          previewSchedule={previewSchedule} refresh={refresh}
           action={(action, values = {}) => run(() => request({op: 'automation_action', project, task, action, ...values}), true)}
           submit={runPrompt}/>)}
     </section>
   </div>;
 }
 
-function ScheduleForm({working, model, create}: {
+function ScheduleForm({working, model, create, previewSchedule}: {
   working: boolean; model: string; create: (data: Record<string, unknown>) => Promise<boolean>;
+  previewSchedule: PreviewSchedule;
 }) {
   const [mode, setMode] = useState<ScheduleMode>('once');
-  const [error, setError] = useState('');
+  const [time, setTime] = useState('08:00');
+  const [custom, setCustom] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [response, setResponse] = useState<{expression: string; value?: SchedulePreview; error?: string}>();
+  let rule: ReturnType<typeof scheduleFields> | undefined;
+  let validation = '';
+  try {
+    rule = scheduleFields(mode, time, custom);
+  } catch (error) {
+    validation = error instanceof Error ? error.message : '计划时间无效。';
+  }
+  const expression = rule?.expression;
+  const preview = response?.expression === expression ? response : undefined;
+  const target = preview?.value?.next_run;
+
+  useEffect(() => {
+    setResponse(undefined);
+    if (!expression) return;
+    let current = true;
+    const timer = window.setTimeout(async () => {
+      try {
+        const value = await previewSchedule(expression);
+        if (!localScheduleTime(value.next_run)) throw new Error('无法取得计划时间。');
+        if (current) setResponse({expression, value});
+      } catch (error) {
+        if (current) setResponse({expression, error: error instanceof Error ? error.message : '无法预览计划。'});
+      }
+    }, 180);
+    return () => {current = false; window.clearTimeout(timer);};
+  }, [expression, previewSchedule, revision]);
+
+  // Do not replace an expired one-shot with tomorrow while the user is still typing.
+  useEffect(() => {
+    if (!target || !expression) return;
+    const remaining = Date.parse(target) - Date.now();
+    if (remaining > 2_147_483_647) return;
+    const timer = window.setTimeout(() => setResponse({expression, error: '预览时间已过，请重新确认。'}), remaining);
+    return () => window.clearTimeout(timer);
+  }, [target, expression]);
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (working || !model) return;
+    if (working || !model || !rule || !target) return;
     const form = event.currentTarget;
     const values = new FormData(form);
-    setError('');
-    try {
-      const schedule = scheduleFields(mode, String(values.get('time') ?? ''), String(values.get('expression') ?? ''),
-        values.has('one_shot'));
-      const ok = await create({label: values.get('label'), payload: values.get('payload'), model, ...schedule});
-      if (ok) {
-        form.reset();
-        setMode('once');
-      }
-    } catch (error) {
-      setError(error instanceof Error ? error.message : '无法创建计划。');
+    const ok = await create({label: values.get('label'), payload: values.get('payload'), model, ...rule,
+      one_shot: rule.one_shot || values.has('one_shot'), expected_next_run: target});
+    if (ok) {
+      form.reset();
+      setMode('once');
+      setTime('08:00');
+      setCustom('');
     }
+    setRevision(value => value + 1);
   }
   return <form className="tools-form" onSubmit={event => void save(event)}>
-    <label>名称<input name="label" required/></label>
+    <label>名称<input name="label" disabled={working} required/></label>
     <div className="tools-inline">
       <div className="select-field">频率<SelectMenu label="频率" value={mode} disabled={working} onChange={value => {
+        if (value === 'custom' && !custom && expression) setCustom(expression);
         setMode(value as ScheduleMode);
-        setError('');
       }} options={[{value:'once', label:'下一次'}, {value:'daily', label:'每天'},
         {value:'weekdays', label:'工作日（周一至周五）'}, {value:'custom', label:'自定义 Cron'}]}/></div>
       {mode === 'custom'
-        ? <label>Cron（本地时间）<input name="expression" placeholder="0 8 * * *" required/></label>
-        : <label>本地时间<input name="time" type="time" defaultValue="08:00" required/></label>}
+        ? <label>Cron（本地时间）<input name="expression" placeholder="0 8 * * *" value={custom}
+          onChange={event => setCustom(event.target.value)} disabled={working} required/></label>
+        : <label>本地时间<input name="time" type="time" value={time}
+          onChange={event => setTime(event.target.value)} disabled={working} required/></label>}
     </div>
-    {mode === 'custom' && <label className="tools-checkbox"><input type="checkbox" name="one_shot"/>只执行一次</label>}
-    <label>到期执行内容<textarea name="payload" rows={3} required/></label>
-    <p className="muted">同一对话的计划共用创建计划时选定的模型。桌面服务运行时按本地时间检查，只使用只读工具。</p>
-    {error && <p className="tools-error" role="alert">{error}</p>}
-    <div className="tools-actions"><button className="primary-button" disabled={working || !model}>
+    {mode === 'custom' && <label className="tools-checkbox"><input type="checkbox" name="one_shot"
+      disabled={working}/>只执行一次</label>}
+    <div className="schedule-preview" role="status">
+      {validation || preview?.error ? <>
+        <span className="tools-error">{validation || preview?.error}</span>
+        {preview?.error && <button type="button" className="secondary-button"
+          onClick={() => setRevision(value => value + 1)}>重新预览</button>}
+      </> : <>
+        <span>下次执行（本地）</span>
+        {target ? <time dateTime={target}>{localScheduleTime(target)}</time> : '计算中…'}
+        {preview?.value?.cron_enabled === false && <span>定时任务已暂停</span>}
+      </>}
+    </div>
+    <label>到期执行内容<textarea name="payload" rows={3} disabled={working} required/></label>
+    <p className="muted">同一对话的计划共用所选模型。桌面服务运行时仅用只读工具，错过的时段不补跑。</p>
+    <div className="tools-actions"><button className="primary-button" disabled={working || !model || !target}>
       {working ? '正在创建…' : '新建计划'}</button>
       {!model && <span className="muted">请先选择模型</span>}</div>
   </form>;
 }
 
-function AutomationPanel({data, model, working, active, action, submit}: {
+function AutomationPanel({data, model, working, active, action, submit, previewSchedule, refresh}: {
   data: Automation; model: string; working: boolean; active: boolean;
   action: (action: string, values?: Record<string, unknown>) => Promise<boolean>;
-  submit: Submit;
+  submit: Submit; previewSchedule: PreviewSchedule; refresh: () => void;
 }) {
   const [tab, setTab] = useState<keyof typeof tabs>('todos');
+  useEffect(() => {
+    if (tab !== 'schedules' || working) return;
+    const due = data.schedules.some(row => row.next_run || row.status === 'running' || row.status === 'pending');
+    if (!due) return;
+    const timer = window.setInterval(() => {if (!document.hidden) refresh();}, 15_000);
+    return () => window.clearInterval(timer);
+  }, [tab, data.schedules, working, refresh]);
   const cannotRun = working || active || !model;
   const taskTitle = (id: string) => data.tasks.find(item => item.id === id)?.subject ?? id;
   const invoke = (label: string, name: string, args: Record<string, unknown>) => submit(label, {name, arguments: args});
@@ -307,12 +374,26 @@ function AutomationPanel({data, model, working, active, action, submit}: {
       {tab === 'jobs' && data.jobs.map(row => record(row.id, row.label, row.status, row.result))}
       {tab === 'schedules' && <>
         <EditAction label="新建计划" disabled={working}>
-          <ScheduleForm working={working} model={model} create={values => action('cron_create', values)}/>
+          <ScheduleForm working={working} model={model} previewSchedule={previewSchedule}
+            create={values => action('cron_create', values)}/>
         </EditAction>
-        {data.schedules.map(row => record(row.id, row.label, row.status, <>
-          <p>{row.expression} · {row.one_shot ? '一次' : '重复'} · 错过 {row.missed} 次</p>
-          <p>{row.payload}</p>{row.detail && <p>{row.detail}</p>}
-        </>, button('移除计划', () => action('cron_remove', {key: row.id}))))}
+        {data.schedules.map(row => {
+          const {next, result} = scheduleSummary(row, data.cron_enabled);
+          return <article className="tools-record" key={row.id}>
+            <header><strong>{row.label}</strong><small>{row.one_shot ? '单次' : '重复'}</small></header>
+            <dl className="schedule-facts">
+              <div><dt>下次执行</dt><dd title="本地时间">{next}</dd></div>
+              <div><dt>上次结果</dt><dd>{result}</dd></div>
+            </dl>
+            <details className="tools-record-detail"><summary>详情</summary>
+              <p>Cron（本地时间） · <code>{row.expression}</code></p>
+              {row.last_fired && <p>最近触发 · {localScheduleTime(row.last_fired)}</p>}
+              {row.missed > 0 && <p>错过 {row.missed} 次{row.last_missed && ' · ' + localScheduleTime(row.last_missed)}</p>}
+              <p>{row.payload}</p>{row.detail && <p>{row.detail}</p>}
+              {button('移除计划', () => action('cron_remove', {key: row.id}))}
+            </details>
+          </article>;
+        })}
       </>}
       {tab === 'goal' && <>
         {record('goal', data.goal.condition || '暂无目标', data.goal.status, <>

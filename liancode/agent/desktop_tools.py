@@ -3,10 +3,12 @@
 import json
 from pathlib import Path
 
+from ..collaboration.schedule import describe_schedule, next_run
 from ..extensions.mcp import register_mcp
 from ..extensions.skills import Skills
 from ..memory.maintenance import register_memory_tools
 from ..orchestration.planning import STATES
+from ..preferences import workbench_settings
 from ..tools import Tools, schema
 from ..tools.registry import FILE_WRITES
 from .capabilities import Capabilities
@@ -40,6 +42,14 @@ def desktop_tools_operation(store, operation, request, *, providers=None):
     automation = operation in ("automation", "automation_action")
     if automation and task is None:
         return {"ok": False, "error": "task_not_found"}
+    if operation == "automation" and "preview_expression" in request:
+        try:
+            target = next_run(_string(request, "preview_expression"))
+        except ValueError:
+            return {"ok": False, "error": "请检查 Cron 表达式的字段和取值范围。"}
+        if not target:
+            return {"ok": False, "error": "该计划没有可执行的日期。"}
+        return {"ok": True, "next_run": target, "cron_enabled": workbench_settings(store)["cron_enabled"]}
 
     root = Path(project)
     quiet = lambda *_: None
@@ -52,7 +62,8 @@ def desktop_tools_operation(store, operation, request, *, providers=None):
                 return _automation_action(store, task, caps, request, providers=providers)
             collab = caps.collaboration
             return {"ok": True, "todos": caps.planning.todo_items(), "tasks": caps.planning.list(),
-                    "schedules": collab.cron.list(), "jobs": collab.jobs.list(), "goal": caps.goal.status(),
+                    "schedules": collab.cron.describe(), "cron_enabled": workbench_settings(store)["cron_enabled"],
+                    "jobs": collab.jobs.list(), "goal": caps.goal.status(),
                     "teams": collab.team.list(), "approvals": collab.team.pending_requests(),
                     "worktrees": collab.worktrees.list(), "workflows": list(caps.workflow.workflows),
                     "workflow_runs": list(reversed(list(store.settings(caps.workflow.category).values())))}
@@ -146,8 +157,10 @@ def _automation_action(store, task, caps, request, *, providers=None):
             models = providers.connections(models)
         if model not in models or type(one_shot) is not bool:
             raise ValueError("请选择用于执行计划的模型连接")
-        record = cron.add(_string(request, "label"), _string(request, "expression"),
-                          _string(request, "payload"), one_shot=one_shot)
+        expected = _string(request, "expected_next_run") if "expected_next_run" in request else None
+        record = describe_schedule(cron.add(_string(request, "label"), _string(request, "expression"),
+                                            _string(request, "payload"), one_shot=one_shot,
+                                            expected_next_run=expected))
         store.save("cron_connections", str(task), model)
     elif action == "cron_remove":
         if not cron.remove(_string(request, "key")):
