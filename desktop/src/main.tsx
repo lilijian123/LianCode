@@ -30,7 +30,7 @@ import { CodeBlock } from './code-block';
 import { ContextGauge } from './context-gauge';
 import { DoctorCard } from './doctor-card';
 import { BackgroundWorkBar } from './background-work';
-import type { DoctorReport } from './doctor-card';
+import type { DoctorReport } from './doctor-data';
 import { codeReferences } from './conversation-content';
 import { attachmentKind, attachmentLimit, mentionAt, mentionKey, officePreviewAttachment, replaceMention } from './composer-context';
 import type { Attachment, Mention, Reference } from './composer-context';
@@ -706,6 +706,11 @@ function App() {
     openSettings(page === 'search' ? 'context' : 'automation');
   }
 
+  function openDoctorSettings(target: 'search' | 'catalog') {
+    if (target === 'catalog') setManagement('catalog');
+    else openPreferences('search');
+  }
+
   async function saveProject(value: ProjectDetails) {
     if (editor?.create) {
       const {project: added} = await request<{project: string}>({op: 'create_project', path: value.path, name: value.name, select: false});
@@ -1271,7 +1276,7 @@ function App() {
           {project && !model && <button type="button" className="primary-button" onClick={() => openSettings('providers')}><Settings size={16}/> 配置模型</button>}
         </section>}
         {!empty && <div className="turns" ref={content}>
-          {doctorsByTurn.get(-1)?.map(report => <DoctorCard key={report.id} report={report}/>)}
+          {doctorsByTurn.get(-1)?.map(report => <DoctorCard key={report.id} report={report} open={openDoctorSettings}/>)}
           {turns.map((turn, index) => <section className="turn" key={turn.userId ?? index}>
             <div className="user-message"><span>你</span><div>{turn.prompt}</div>
               {turn.userId !== undefined && <button type="button" className="icon-button edit-message" title="编辑并重新发送"
@@ -1312,7 +1317,7 @@ function App() {
                     }}>{turn.answer}</ReactMarkdown>
                 </div>}
               </div>}
-            {doctorsByTurn.get(index)?.map(report => <DoctorCard key={report.id} report={report}/>)}
+            {doctorsByTurn.get(index)?.map(report => <DoctorCard key={report.id} report={report} open={openDoctorSettings}/>)}
           </section>)}
           {pendingPrompt && <section className="turn"><div className="user-message"><span>你</span><div>{pendingPrompt}</div></div>
             <div className="assistant-label"><span><Code2 size={15}/></span> Harness <i className="running-dot"/></div>

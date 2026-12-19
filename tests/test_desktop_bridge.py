@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -39,6 +40,18 @@ class TemporaryKeyring(KeyringBackend):
 
 
 class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(shutil.which("git"), "Git is not installed")
+    async def test_doctor_probes_a_real_worktree_with_desktop_stdin_held_open(self):
+        subprocess.run(["git", "init", "--quiet", str(self.project)], stdin=subprocess.DEVNULL, check=True)
+        task = Store(self.database).new_task(str(self.project), "体检")
+        for _ in range(2):
+            result = await self.request("doctor", task=task)
+            checks = {row["id"]: row for row in result["report"]["checks"]}
+            self.assertEqual(checks["git"]["status"], "ok", checks["git"])
+            self.assertIn("已识别", checks["git"]["detail"])
+            self.assertEqual(checks["search"]["status"], "skipped")
+            self.assertIsNone(self.process.returncode)
+
     async def test_doctor_reports_write_contention_without_submitting_model_messages(self):
         requests = []
 
@@ -103,6 +116,7 @@ class DesktopBridgeTests(unittest.IsolatedAsyncioTestCase):
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env=dict(os.environ, LIANCODE_SESSION_TOKEN=self.token, PYTHONPATH=str(Path(__file__).parent),
                      PYTHON_KEYRING_BACKEND="test_desktop_bridge.TemporaryKeyring",
+                     LIANCODE_SEARXNG_URL="",
                      LIANCODE_HARNESS_HOME=str(self.workspace / ".harness")),
         )
         line = await asyncio.wait_for(self.process.stdout.readline(), 10)

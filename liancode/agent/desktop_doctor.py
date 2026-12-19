@@ -27,7 +27,7 @@ async def _measure(identifier, label, check, suggestion):
         status, detail = "error", "无法完成检查"
     return {"id": identifier, "label": label, "status": status, "detail": detail,
             "elapsed_ms": round((perf_counter() - started) * 1000),
-            **({"suggestion": suggestion} if status != "ok" else {})}
+            **({"suggestion": suggestion} if status in ("warning", "error") and suggestion else {})}
 
 
 def _sqlite(store):
@@ -46,16 +46,46 @@ def _sqlite(store):
 
 
 def _git(project):
-    options = {"capture_output": True, "text": True, "timeout": 3}
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"}}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0", LC_ALL="C")
+    # The desktop bridge holds stdin open and reads it until shutdown. On Windows
+    # even Git's version probe can block if it inherits that pipe.
+    options = {"stdin": subprocess.DEVNULL, "capture_output": True, "encoding": "utf-8",
+               "errors": "replace", "env": env, "timeout": 3}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NO_WINDOW
-    version = subprocess.run(["git", "--version"], check=True, **options).stdout.strip()
-    if not project:
-        return "ok", version
-    repo = subprocess.run(["git", "-C", project, "rev-parse", "--is-inside-work-tree"], **options)
-    if repo.returncode or repo.stdout.strip() != "true":
-        return "warning", f"{version} · 当前目录不是 Git 工作树"
-    return "ok", f"{version} · 已识别项目工作树"
+    step = "版本"
+    try:
+        result = subprocess.run(["git", "--version"], **options)
+        version = result.stdout.strip()
+        if result.returncode or not version.startswith("git version "):
+            return "error", "无法获取 Git 版本，请检查安装和 PATH"
+        if not project:
+            return "ok", version
+        step = "工作树"
+        repo = subprocess.run(["git", "--no-pager", "-c", "core.fsmonitor=false", "-C", project,
+                               "rev-parse", "--is-inside-work-tree"], **options)
+    except FileNotFoundError:
+        return "error", "未找到 Git，请检查安装和 PATH 后重启应用"
+    except subprocess.TimeoutExpired:
+        return "error", f"Git {step}检查超时（3 秒）"
+    except OSError:
+        return "error", "无法启动 Git，请检查可执行文件权限"
+
+    if not repo.returncode:
+        if repo.stdout.strip() == "true":
+            return "ok", f"{version} · 已识别项目工作树"
+        if repo.stdout.strip() == "false":
+            return "warning", f"{version} · 当前目录不在工作树内，请选择项目工作目录"
+    # Never persist raw stderr: it can include local paths or configuration.
+    if repo.stderr.startswith("fatal: not a git repository (or any"):
+        return "ok", f"{version} · 当前项目是普通目录，未使用 Git"
+    if "detected dubious ownership" in repo.stderr:
+        return "error", "仓库所有权与当前用户不符，Git 已拒绝访问"
+    if "cannot change to" in repo.stderr:
+        return "error", "无法访问项目目录，请检查路径与读取权限"
+    return "error", f"无法读取 Git 仓库（退出码 {repo.returncode}），请检查仓库配置和权限"
 
 
 async def inspect_environment(store, providers, client, project):
@@ -122,16 +152,25 @@ async def inspect_environment(store, providers, client, project):
         return [await _measure("mcp", "MCP", summary, "检查扩展设置")]
 
     async def search():
+        disabled = store.settings("disabled_tools")
+        permissions = store.settings(f"permissions:{project}") if project else {}
+        if "web_search" in disabled:
+            return "disabled", "已在工具列表中全局关闭 web_search"
+        if permissions.get("web_search") == "deny":
+            return "disabled", "当前项目禁止使用 web_search"
         endpoint = search_location(store.settings("network").get("searxng_url", ""))
+        if not endpoint:
+            hint = "" if "fetch_url" in disabled or permissions.get("fetch_url") == "deny" else "。已有网址可直接读取"
+            return "skipped", f"未配置 SearXNG，暂不能按关键词搜索{hint}"
         _, error = await search_results(client, endpoint, "LianCode", 1)
-        return ("warning", error) if error else ("ok", "SearXNG JSON 搜索可用")
+        return ("error", error) if error else ("ok", "SearXNG JSON 搜索可用")
 
     sidecar_row, database, keyring_row, git, vendors, mcp, web = await asyncio.gather(
         _measure("sidecar", "本地服务", sidecar, "打开启动日志检查 Sidecar"),
         _measure("sqlite", "SQLite", lambda: asyncio.to_thread(_sqlite, store), "等待写入完成后重试，或检查数据库目录权限"),
         _measure("keyring", "系统凭据库", credentials, "解锁或启用系统凭据库后重试"),
-        _measure("git", "Git", lambda: asyncio.to_thread(_git, project), "检查 Git 安装和项目仓库"),
+        _measure("git", "Git", lambda: asyncio.to_thread(_git, project), None),
         provider_checks(), mcp_checks(),
-        _measure("search", "联网搜索", search, "在设置中配置并测试 SearXNG；已有网址时可直接读取"),
+        _measure("search", "联网搜索", search, None),
     )
     return [sidecar_row, database, keyring_row, git, *vendors, *mcp, web]

@@ -20,5 +20,8 @@
 .doctor-checks i {width: 6px; height: 6px; border-radius: 50%; background: var(--success);}
 .doctor-checks [data-status="warning"] i {background: var(--warning);}
 .doctor-checks [data-status="error"] i {background: var(--alert);}
+.doctor-checks [data-status="skipped"] i, .doctor-checks [data-status="disabled"] i {background: var(--muted);}
 .doctor-checks p {grid-column: 2 / -1; margin: 0; color: var(--muted); overflow-wrap: anywhere;}
 .doctor-checks p span {display: block;}
+.doctor-checks p button {color: var(--accent); margin-left: 6px; padding: 0; border: 0; background: none; font: inherit;}
+.doctor-checks p button:hover {text-decoration: underline;}
