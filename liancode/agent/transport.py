@@ -123,19 +123,31 @@ class LocalSessionServer:
         changed = asyncio.Event()
         subscribers = self._subscribers.setdefault(task, set())
         subscribers.add(changed)
+        message_cursor = None
         try:
             while not reader.at_eof():
                 changed.clear()
                 if task is None:
                     frame = {"ok": True}
                 else:
-                    snapshot = await self._respond({"op": "snapshot", "task": task})
-                    if snapshot["ok"]:
-                        events = self.store.event_records(task, after)
-                        frame = {"ok": True, "from_seq": after, "snapshot": snapshot, "events": events}
-                        after = snapshot["event_seq"]
+                    events = self.store.event_records(task, after)
+                    frame = {"ok": True, "from_seq": after, "events": events}
+                    if message_cursor is not None and events and all(
+                        row["kind"] in ("text", "reasoning_delta", "tool_output") for row in events
+                    ):
+                        after = frame["event_seq"] = events[-1]["seq"]
                     else:
-                        frame = snapshot
+                        snapshot = await self._respond({"op": "snapshot", "task": task,
+                                                        "messages_after": message_cursor or 0})
+                        if snapshot["ok"]:
+                            frame["snapshot"] = snapshot
+                            if message_cursor is not None:
+                                frame["messages_after"] = message_cursor
+                            ids = snapshot["message_ids"]
+                            message_cursor = ids[-1] if ids else message_cursor or 0
+                            after = snapshot["event_seq"]
+                        else:
+                            frame = snapshot
                 writer.write(json.dumps(frame).encode() + b"\n")
                 await writer.drain()
                 if not frame["ok"]:
@@ -210,7 +222,10 @@ class LocalSessionServer:
         active = self._runs.get(task)
         pending = self._approvals.get(task)
         if operation == "snapshot":
-            records = self.store.message_records(task)
+            after = request.get("messages_after", 0)
+            if type(after) is not int or not 0 <= after < 2**53:
+                return {"ok": False, "error": "invalid_request"}
+            records = self.store.message_records(task, after)
             messages = []
             for _, body in records:
                 if "thinking" in body:

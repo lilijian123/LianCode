@@ -7,6 +7,8 @@ from codecs import getincrementaldecoder
 from contextlib import suppress
 from pathlib import Path
 
+from ..streaming import TextBuffer
+
 
 async def command(path, command, event, output_chunk=None):
     job = None
@@ -55,14 +57,17 @@ async def command(path, command, event, output_chunk=None):
                 process.stdin.close()
             decoder = getincrementaldecoder("utf-8")(errors="replace")
             output = []
+            chunks = TextBuffer(output_chunk) if output_chunk is not None else None
             while data := await process.stdout.read(8192):
                 text = decoder.decode(data)
                 output.append(text)
-                if text and output_chunk is not None:
-                    output_chunk(text)
+                if text and chunks:
+                    chunks.write(text)
             tail = decoder.decode(b"", final=True)
-            if tail and output_chunk is not None:
-                output_chunk(tail)
+            if chunks:
+                if tail:
+                    chunks.write(tail)
+                chunks.flush()
             await process.wait()
             return "".join(output) + tail
 

@@ -83,6 +83,28 @@ test('accepts ordered reconnect events once even when events for other tasks cre
   assert.throws(() => mergeSessionFrame(before, {...reconnect, from_seq: 4, events: [second]}));
 });
 
+test('stream deltas retain history, append message rows once and recover from a full snapshot', () => {
+  const original = {task: {id: 4}, active: true, event_seq: 1, approval: null,
+    messages: [{role: 'user', content: 'old'}], message_ids: [12]};
+  const start = {snapshot: original, events: [{seq: 1, kind: 'run_started'}]};
+  const text = {from_seq: 1, event_seq: 5, events: [{seq: 5, kind: 'text', data: 'ok'}]};
+  const live = mergeSessionFrame(start, text);
+  assert.strictEqual(live.snapshot.messages, original.messages);
+  assert.equal(live.snapshot.event_seq, 5);
+  assert.strictEqual(mergeSessionFrame(live, text), live);
+  const done = {from_seq: 5, messages_after: 12, events: [{seq: 7, kind: 'transport_finished'}],
+    snapshot: {...original, active: false, event_seq: 7, messages: [{role: 'assistant', content: 'ok'}], message_ids: [17]}};
+  const after = mergeSessionFrame(live, done);
+  assert.deepEqual(after.snapshot.message_ids, [12, 17]);
+  assert.deepEqual(after.snapshot.messages.map(row => row.content), ['old', 'ok']);
+  assert.equal(after.snapshot.active, false);
+  assert.strictEqual(mergeSessionFrame(after, done), after);
+  assert.throws(() => mergeSessionFrame(start, done));
+  assert.throws(() => mergeSessionFrame(live, {...done, messages_after: 10}));
+  const recovered = mergeSessionFrame(live, {from_seq: 5, snapshot: after.snapshot, events: done.events});
+  assert.deepEqual(recovered, after);
+});
+
 test('direct tool output stays in tool history instead of appearing as an assistant message', () => {
   const turns = buildConversation([
     {role: 'user', content: '调用工具'},

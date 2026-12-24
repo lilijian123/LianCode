@@ -54,6 +54,68 @@ class ModelBudgetTests(unittest.IsolatedAsyncioTestCase):
     def windows(self):
         return [row["data"] for row in self.store.events(self.task, "context_window")]
 
+    async def test_usage_calibrates_the_next_turn_and_resets_after_compaction(self):
+        config = model("small", 8192, tools=False)
+        await self.run_model(config, "第一轮" * 200, respond=lambda _: answer(usage={"prompt_tokens": 6200}))
+        self.store = Store(self.store.path)
+
+        def respond(frame):
+            if "会话压缩" in frame["messages"][0]["content"]:
+                return answer({"content": "保留第一轮决定"}, usage={"prompt_tokens": 7100})
+            return answer()
+
+        self.assertEqual(await self.run_model(config, "继续", respond=respond), "已完成")
+        self.assertEqual(len(self.frames), 3)
+        self.assertIn("保留第一轮决定", self.frames[-1]["messages"][0]["content"])
+        self.assertEqual(self.frames[-1]["messages"][-1]["content"], "继续")
+        self.assertLess(self.windows()[-1]["input_tokens"], 1500)
+
+    async def test_correction_is_based_on_raw_estimate_and_does_not_follow_a_model_switch(self):
+        config = model("small", 8192, tools=False)
+        for used in (3200, 3400):
+            await self.run_model(config, respond=lambda _: answer(usage={"prompt_tokens": used}))
+        self.assertAlmostEqual(self.windows()[-2]["input_tokens"], 3200, delta=100)
+        await self.run_model(config)
+        self.assertAlmostEqual(self.windows()[-1]["input_tokens"], 3400, delta=100)
+        await self.run_model(config, respond=lambda _: answer(usage={"prompt_tokens": 6200}))
+        await self.run_model(model("other", 8192, tools=False))
+        self.assertLess(self.windows()[-1]["input_tokens"], 1500)
+        self.assertFalse(self.store.events(self.task, "compaction"))
+
+    async def test_calibration_shrinks_optional_history_but_keeps_the_latest_receipt_notice(self):
+        def respond(frame):
+            if len(self.frames) == 1:
+                return answer({"tool_calls": [{"index": 0, "id": "list", "function": {
+                    "name": "list_files", "arguments": '{"path":"."}'}}]}, usage={"prompt_tokens": 7150})
+            return answer()
+
+        self.assertEqual(await self.run_model(model("small", 8192), respond=respond), "已完成")
+        self.assertIn("先核实结果", self.frames[-1]["messages"][0]["content"])
+        self.assertEqual(self.frames[-1]["messages"][-1]["content"], "你好")
+
+    async def test_compaction_keeps_real_tool_status_across_restart_and_repeated_summaries(self):
+        config = model("test", 16384)
+        (self.project / "a.txt").write_text("文件原文", encoding="utf-8")
+        calls = [{"index": 0, "id": "a", "function": {"name": "read_file", "arguments": '{"path":"a.txt"}'}},
+                 {"index": 1, "id": "b", "function": {
+                     "name": "write_file", "arguments": '{"path":"b.txt","text":"proposed"}'}}]
+        status = await self.run_model(config, respond=lambda _: answer({"tool_calls": calls})
+                                      if len(self.frames) == 1 else answer())
+        self.assertEqual(status, "已拒绝")
+        for _ in range(2):
+            self.assertEqual(await self.run_model(config, "/compact"), "已完成")
+            self.store = Store(self.store.path)
+        await self.run_model(config, "接着做")
+        summary = self.frames[-1]["messages"][0]["content"]
+        self.assertIn("近期工具执行记录", summary)
+        evidence = json.loads(summary.split("近期工具执行记录\n")[-1])
+        self.assertEqual(evidence, [
+            {"name": "read_file", "path": "a.txt", "status": "completed"},
+            {"name": "write_file", "path": "b.txt", "status": "denied"},
+        ])
+        self.assertNotIn("proposed", summary)
+        self.assertNotIn("文件原文", summary)
+
     def test_oversized_batch_leaves_notice_when_even_call_ids_cannot_fit(self):
         user = {"role": "user", "content": "读文件"}
         calls = [{"id": str(i), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
@@ -93,8 +155,10 @@ class ModelBudgetTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn(f"开始{i}", receipt["content"])
                     self.assertIn(f"末尾{i}", receipt["content"])
                     self.assertIn("资料" * 700, raw[i]["content"])
+                    self.assertNotIn("evidence", receipt)
                     if limit == 32768:
-                        self.assertEqual(receipt, raw[i])
+                        self.assertEqual(dict(receipt, evidence={"name": "read_file", "path": f"{i}.txt",
+                                                                "status": "completed"}), raw[i])
                     else:
                         self.assertIn("已截断", receipt["content"])
                 window = self.windows()[-1]

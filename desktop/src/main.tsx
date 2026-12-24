@@ -304,7 +304,7 @@ function App() {
           }
           return;
         }
-        if ('snapshot' in frame) {
+        if ('events' in frame) {
           try {
             const next = mergeSessionFrame(view, frame);
             if (next !== view) {

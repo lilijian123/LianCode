@@ -126,6 +126,7 @@ class ToolOutcome:
     output: str
     status: Literal["completed", "failed", "denied", "cancelled", "paused"]
     error_digest: bytes | None = None
+    resource: str | None = None
 
 
 class ApprovalDenied(Exception):
@@ -283,7 +284,7 @@ class Tools:
             if return_outcome and status != "completed":
                 error_digest = hashlib.sha256(result.encode("utf-8", errors="surrogatepass")).digest()
             result = result[:9_000] + f"\n[输出过长，完整工具结果 {reference}]\n" + result[-3_000:]
-        return ToolOutcome(result, status, error_digest) if return_outcome else result
+        return ToolOutcome(result, status, error_digest, info.get("resource")) if return_outcome else result
 
     async def _authorize(self, entry, arguments, actor, info):
         # Keep the approved arguments private to this invocation across the await.
@@ -307,7 +308,7 @@ class Tools:
                 grants = (PermissionRule("allow", tool=name, action=entry.action, resource=self.project),)
             scope = None
             tests = builtin and name == "run_tests"
-            if tests or (builtin and name in FILE_WRITES):
+            if builtin and (name in FILE_WRITES or name in ("read_file", "run_tests", "run_command")):
                 info["resource"] = str(path.relative_to(self.project))
             file_approval = builtin and name in FILE_WRITES and classification == "require-approval"
             if file_approval:

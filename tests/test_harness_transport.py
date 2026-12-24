@@ -49,6 +49,65 @@ class LocalSessionServerTest(unittest.IsolatedAsyncioTestCase):
         await writer.drain()
         return json.loads(await asyncio.wait_for(reader.readline(), 2))
 
+    async def test_subscription_sends_stream_deltas_and_only_appends_new_messages(self):
+        release = asyncio.Event()
+
+        async def dispatch(task, prompt, emit, approve):
+            await release.wait()
+            emit("text", "新片段")
+            await approve("确认")
+            self.store.add_message(task, {"role": "assistant", "content": "完成"})
+            return "已完成"
+
+        old = self.store.add_message(self.task, {"role": "user", "content": "历史" * 2000})
+        port = await self.start(dispatch)
+        control = await self.connect(port)
+        await self.request(control, "submit", task=self.task, request_id="first", prompt="开始")
+        stream = await self.connect(port)
+        initial = await self.request(stream, "subscribe", task=self.task)
+        self.assertEqual(initial["snapshot"]["message_ids"], [old])
+        release.set()
+        approval = json.loads(await asyncio.wait_for(stream[0].readline(), 2))
+        self.assertEqual(approval.get("messages_after"), old)
+        self.assertEqual(approval["snapshot"]["messages"], [])
+        self.assertEqual(approval["events"][0]["data"], "新片段")
+        await self.request(control, "approve", task=self.task, allow=True,
+                           approval_id=approval["snapshot"]["approval"]["approval_id"])
+        appended = []
+        while True:
+            update = json.loads(await asyncio.wait_for(stream[0].readline(), 2))
+            appended.extend(update["snapshot"]["messages"])
+            if not update["snapshot"]["active"]:
+                break
+        self.assertEqual(appended, [{"role": "assistant", "content": "完成"}])
+        reconnect = await self.connect(port)
+        full = await self.request(reconnect, "subscribe", task=self.task, last_seq=update["snapshot"]["event_seq"])
+        self.assertEqual(len(full["snapshot"]["messages"]), 2)
+        self.assertEqual(full["events"], [])
+
+    async def test_live_text_does_not_resend_a_snapshot(self):
+        start, finish = asyncio.Event(), asyncio.Event()
+
+        async def dispatch(task, prompt, emit, approve):
+            await start.wait()
+            emit("text", "好")
+            await finish.wait()
+            return "已完成"
+
+        self.store.add_message(self.task, {"role": "user", "content": "长历史" * 2000})
+        port = await self.start(dispatch)
+        control = await self.connect(port)
+        await self.request(control, "submit", task=self.task, request_id="delta", prompt="继续")
+        stream = await self.connect(port)
+        first = await self.request(stream, "subscribe", task=self.task)
+        start.set()
+        delta = json.loads(await asyncio.wait_for(stream[0].readline(), 2))
+        finish.set()
+        self.assertNotIn("snapshot", delta.keys())
+        self.assertEqual(delta["from_seq"], first["snapshot"]["event_seq"])
+        self.assertEqual(delta["event_seq"], delta["events"][0]["seq"])
+        self.assertEqual(delta["events"][0]["data"], "好")
+
     async def test_disconnect_replays_ordered_events_without_resubmitting(self):
         started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
 

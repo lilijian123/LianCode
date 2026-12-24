@@ -53,7 +53,9 @@ export type Snapshot = {task: Task; active: boolean; event_seq: number; messages
   inputs?: SessionInput[]; budget?: TaskBudget; run_budget?: TaskBudget; approval: Approval | null; background_work?: BackgroundWork[]};
 export type SessionEvent = {seq: number; kind: string; data: unknown; run?: number | null};
 export type SessionView = {snapshot: Snapshot; events: SessionEvent[]};
-export type SessionFrame = SessionView & {ok: true; from_seq: number};
+export type SessionFrame = {ok: true; from_seq: number; events: SessionEvent[]} & (
+  {snapshot: Snapshot; messages_after?: number} | {event_seq: number}
+);
 
 export function executionOutcome(events: SessionEvent[]): {status: string; detail?: string} {
   const start = events.findLastIndex(event => event.kind === 'transport_submitted' || event.kind === 'run_started');
@@ -68,11 +70,25 @@ export function executionOutcome(events: SessionEvent[]): {status: string; detai
 
 export function mergeSessionFrame(previous: SessionView | null, frame: SessionFrame): SessionView {
   const cursor = previous?.snapshot.event_seq ?? 0;
-  const {snapshot} = frame;
-  if (previous && snapshot.event_seq <= cursor) return previous;
+  const end = 'snapshot' in frame ? frame.snapshot.event_seq : frame.event_seq;
+  if (previous && end <= cursor) return previous;
   const next = frame.events.filter(event => event.seq > cursor);
-  if (frame.from_seq > cursor || (next.at(-1)?.seq ?? cursor) !== snapshot.event_seq) {
+  if (frame.from_seq > cursor || (next.at(-1)?.seq ?? cursor) !== end) {
     throw new Error('会话事件序列不连续');
+  }
+  let snapshot: Snapshot;
+  if ('snapshot' in frame && frame.messages_after === undefined) {
+    snapshot = frame.snapshot;
+  } else {
+    if (!previous || frame.from_seq !== cursor) throw new Error('缺少会话快照');
+    const base = previous.snapshot;
+    if ('snapshot' in frame) {
+      if (frame.messages_after !== (base.message_ids?.at(-1) ?? 0)) throw new Error('会话消息序列不连续');
+      snapshot = {...frame.snapshot, messages: [...base.messages, ...frame.snapshot.messages],
+        message_ids: [...(base.message_ids ?? []), ...(frame.snapshot.message_ids ?? [])]};
+    } else {
+      snapshot = {...base, event_seq: end};
+    }
   }
   return {snapshot, events: [...(previous?.events ?? []), ...next]};
 }

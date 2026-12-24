@@ -219,7 +219,7 @@ class Capabilities:
                 lambda tool, args, call_id=None: worker.invoke(tool, args, allowed, call_id,
                                                                actor=f"team/{name}" if journal else "agent",
                                                                return_outcome=call_id is not None),
-                event, record_work_text, save, **({"journal": journal} if journal else {}),
+                event, record_work_text, save, **({"journal": self.agent.tool_journal(*journal)} if journal else {}),
             )
         finally:
             if isolated_review:
@@ -366,6 +366,10 @@ class Capabilities:
             self.event("team_result", dict(result, name=name))
             updates.append(f"{name} · {result.get('status', '已返回')} · {result.get('detail', '')[:2500]}")
         return "\n".join(updates)
+
+    def todo_reminder(self):
+        todos = self.planning.todo_items()
+        return "\n当前待办\n" + self.planning.render_todo(todos) if todos else ""
 
     def drain(self):
         notes = self.collaboration.jobs.drain()

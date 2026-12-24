@@ -83,13 +83,16 @@ def supervised_context(identity, skill, memory, dag, decisions):
     return "\n\n".join(filter(None, sections))
 
 
-def context(rules, history, schemas, budget):
+def context(rules, history, schemas, budget, *, correction=0):
     system = {"role": "system", "content": rules}
     available = budget - size(schemas) - size(system) - 32
     current = next(message for message in reversed(history) if message["role"] == "user")
     available -= size(current)
     if available < 0:
         raise ContextLimit("当前需求、项目规则和工具超过上下文预算，请缩短输入或调整模型预算")
+    # Calibration only reduces optional history. The prompt and latest receipt notice take priority.
+    hard_available = available
+    available = max(0, available - max(0, correction))
     selected = []
     for group in reversed(message_groups(enumerate(history))):
         if group[0][1] is current:
@@ -113,7 +116,7 @@ def context(rules, history, schemas, budget):
         if cost > available:
             if calls and not selected:
                 notice = f"\n最新一批 {len(calls)} 次工具调用的回执已截断。先核实结果，勿重复执行。"
-                if size(notice) > available:
+                if size(notice) > hard_available:
                     raise ContextLimit("上下文不足以保留最新工具回执，请缩短输入或调整模型预算")
                 system["content"] += notice
             if not any(row[0] is current for row in selected):
@@ -135,20 +138,21 @@ class SessionContext:
         self.compaction_savings = 0
 
     async def prepare(self, rules, schemas, budget, summarize, event, force=False, *, save_checkpoint=None,
-                      compact_percent=80, model_view=None, allow_summary=True):
+                      compact_percent=80, model_view=None, allow_summary=True, correction=0):
         records = self.store.message_records(self.task, self.cutoff)
         if model_view:
             records = [(key, model_view(message)) for key, message in records]
         fixed = size(rules) + size(schemas) + (size(self.user_message) if self.user_id <= self.cutoff else 0)
         threshold = budget * compact_percent // 100
         remaining = sum(size(message) for _, message in records)
-        above_threshold = fixed + size(self.summary) + remaining > threshold
+        estimated = fixed + size(self.summary) + remaining
+        above_threshold = estimated + correction > threshold or estimated > budget
         if allow_summary and (force or (not self.compaction_unavailable and above_threshold)):
             groups = message_groups(records)
             included = []
             source_budget = max(0, budget * 3 // 4 - size(self.summary) - 200)
             for group in groups[:-1]:
-                if remaining <= budget * 2 // 5 and (not force or included):
+                if remaining + max(0, correction) <= budget * 2 // 5 and (not force or included):
                     break
                 record_limit = min(1600, max(200, budget // 8))
                 compacted_source = []
@@ -184,8 +188,18 @@ class SessionContext:
                     self.compaction_unavailable = True
                     event("compaction", {"status": "摘要生成失败", "detail": type(error).__name__})
                 else:
+                    correction = 0
                     self.cutoff = included[-1]["id"]
-                    summary = summary[:min(5500, budget // 4)]
+                    limit = min(5500, budget // 4)
+                    results = self.store.recent_tool_results(self.task, self.cutoff)
+                    evidence = ""
+                    while results:
+                        table = "\n\n近期工具执行记录\n" + json.dumps(results, ensure_ascii=False, separators=(",", ":"))
+                        if len(table) <= limit // 2:
+                            evidence = table
+                            break
+                        results.pop(0)
+                    summary = summary[:limit - len(evidence)] + evidence
                     retired = sum(size(message) for key, message in records if key <= self.cutoff and key != self.user_id)
                     self.compaction_savings = max(0, retired + size(self.summary) - size(summary))
                     self.summary = summary
@@ -200,4 +214,4 @@ class SessionContext:
             available = budget - size(rules) - size(schemas) - size(self.user_message) - 100
             if available > 100:
                 rules += "\n\n本任务以前的会话摘要\n" + excerpt(self.summary, available - 40)
-        return context(rules, [message for _, message in records], schemas, budget)
+        return context(rules, [message for _, message in records], schemas, budget, correction=correction)

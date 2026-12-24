@@ -235,6 +235,22 @@ class Store:
     def save_checkpoint(self, task, through_id, summary):
         self._query("INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)", (task, through_id, summary))
 
+    def recent_tool_results(self, task, through_id):
+        rows = self._query("""
+            SELECT json_extract(body,'$.evidence') AS evidence FROM messages
+            WHERE task=? AND id<=? AND evidence IS NOT NULL ORDER BY id DESC LIMIT 12
+        """, (task, through_id))
+        return [json.loads(row[0]) for row in reversed(rows)]
+
+    def context_correction(self, task, connection, model):
+        rows = self._query("""
+            SELECT body FROM events WHERE task=? AND kind='context_window' ORDER BY id DESC LIMIT 1
+        """, (task,))
+        window = json.loads(rows[0][0]) if rows else {}
+        if window.get("connection") == connection and window.get("model") == model:
+            return window["correction_tokens"]
+        return 0
+
     def save_harness_checkpoint(self, task, project, *, planning=None, decisions=(), worktree=None, lease=None):
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")

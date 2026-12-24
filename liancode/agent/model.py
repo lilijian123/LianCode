@@ -10,6 +10,7 @@ from time import monotonic, time
 import httpx
 
 from ..memory.context import size
+from ..streaming import TextBuffer
 
 KEYRING_SERVICE = "LianCode/model"
 MODEL_CAPABILITIES = ("tool_calling", "vision", "reasoning")
@@ -235,7 +236,7 @@ def response_reserve(config):
 
 def model_message(config, schemas, message):
     """Discard local-only history before selection. Never mutate the saved conversation."""
-    wire = {key: value for key, value in message.items() if key not in ("thinking", "origin")}
+    wire = {key: value for key, value in message.items() if key not in ("thinking", "origin", "evidence")}
     thinking = message.get("thinking", {})
     if thinking.get("connection") == config.name:
         if config.protocol == "Anthropic Messages":
@@ -294,18 +295,22 @@ async def stream(client, config, secret, messages, schemas, emit, *, on_estimate
     thinking_elapsed = 0
     thinking_closed = False
     started = monotonic()
+    output = TextBuffer(lambda text: emit("text", text))
+    reasoning_output = TextBuffer(lambda text: emit("reasoning_delta", {"text": text, "elapsed_ms": thinking_elapsed}))
 
     def note(text):
         nonlocal thinking_elapsed, thinking_closed
         if text:
+            output.flush()
             thoughts.append(text)
             thinking_elapsed = round((monotonic() - started) * 1000)
             thinking_closed = False
-            emit("reasoning_delta", {"text": text, "elapsed_ms": thinking_elapsed})
+            reasoning_output.write(text)
 
     def close_thinking():
         nonlocal thinking_closed, thinking_elapsed
         if thoughts and not thinking_closed:
+            reasoning_output.flush()
             thinking_closed = True
             thinking_elapsed = round((monotonic() - started) * 1000)
             emit("reasoning_end", {"elapsed_ms": thinking_elapsed})
@@ -368,7 +373,7 @@ async def stream(client, config, secret, messages, schemas, emit, *, on_estimate
                     close_thinking()
                 if content := delta.get("content"):
                     parts.append(content)
-                    emit("text", content)
+                    output.write(content)
                 for chunk in delta.get("tool_calls", []):
                     call = calls.setdefault(chunk["index"], {"id": "", "type": "function",
                                                               "function": {"name": "", "arguments": ""}})
@@ -387,6 +392,7 @@ async def stream(client, config, secret, messages, schemas, emit, *, on_estimate
             raise IncompleteModelStream(bool(parts or calls or thoughts)) from error
         finally:
             close_thinking()
+            output.flush()
     if not terminal:
         raise IncompleteModelStream(bool(parts or calls or thoughts))
     if any(not call["id"] or not call["function"]["name"] for call in calls.values()):
