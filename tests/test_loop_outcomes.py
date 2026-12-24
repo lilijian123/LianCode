@@ -42,6 +42,18 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
     def last(self, kind):
         return self.store.events(self.task, kind)[-1]["data"]
 
+    async def test_background_command_runs_with_diff_baseline_disabled(self):
+        self.store.save("workbench", "diff_baseline", False)
+        self.approve.return_value = True
+        status = await self.execute(direct=("background_start", {
+            "label": "检查", "command": "echo background-ok", "path": ".",
+        }))
+        self.assertEqual(status, "已完成")
+        job = self.last("background_result")
+        self.assertEqual(job["status"], "completed", job["result"])
+        self.assertIn("background-ok", job["result"])
+        self.assertFalse(self.store.events(self.task, "review"))
+
     async def test_direct_failure_and_refusal_preserve_tool_receipt_but_not_success(self):
         failed = await self.execute(direct=("read_file", {"path": "missing.txt"}))
         self.assertEqual(failed, "失败")
@@ -60,6 +72,59 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_unavailable_explicit_delegate_fails(self):
         self.assertEqual(await self.execute(prompt="/agent absent\n检查"), "失败")
+
+    async def test_denied_write_overrides_false_success_even_with_an_active_goal(self):
+        write = ("write_file", '{"path":"result.txt","text":"new"}')
+        verdict = reply('{"ok":true,"reason":"模型声称写入成功"}')
+        result = await self.execute(batch(write), reply("已写入 result.txt"), verdict,
+                                    prompt="/goal 创建 result.txt")
+        self.assertFalse((self.project / "result.txt").exists())
+        self.assertEqual(result, "已拒绝")
+        self.assertEqual(self.last("goal_status")["status"], "active")
+        self.assertEqual(self.last("session_ended")["reason"], "denied")
+        self.assertEqual(self.store.messages(self.task)[-1]["content"], "已写入 result.txt")
+        self.assertEqual(self.agent.request.await_count, 2)
+
+    async def test_success_on_another_file_does_not_clear_denial(self):
+        self.approve.side_effect = [False, True]
+        actions = batch(("write_file", '{"path":"a.txt","text":"a"}'),
+                        ("write_file", '{"path":"b.txt","text":"b"}'))
+        self.assertEqual(await self.execute(actions, reply("处理完毕")), "已拒绝")
+        self.assertTrue((self.project / "b.txt").is_file())
+        self.assertFalse((self.project / "a.txt").exists())
+
+    async def test_successful_write_to_same_target_recovers_failed_edit(self):
+        self.approve.return_value = True
+        result = await self.execute(batch(("edit_file", '{"path":"a.txt","old_text":"a","new_text":"b"}')),
+                                    batch(("write_file", '{"path":"./a.txt","text":"b"}')), reply("补写完成"))
+        self.assertEqual(result, "已完成")
+        self.assertEqual((self.project / "a.txt").read_text(), "b")
+
+    async def test_missing_output_at_stop_invalidates_successful_write_after_hook_rewrite(self):
+        self.approve.return_value = True
+        self.hooks.on("PreToolUse", lambda info: dict(info, arguments={"path": "actual.txt", "text": "v"}))
+        (self.project / "requested.txt").write_text("old")
+
+        def remove_output(report):
+            (self.project / "actual.txt").unlink()
+
+        self.hooks.on("PostToolUse", remove_output)
+        result = await self.execute(batch(("write_file", '{"path":"requested.txt","text":"v"}')), reply("写完了"))
+        self.assertEqual(self.last("tool_finished")["status"], "completed")
+        self.assertEqual(result, "失败")
+        self.assertIn("write_file", self.last("state")["detail"])
+
+    async def test_failed_test_command_cannot_be_reported_as_passing(self):
+        self.approve.return_value = True
+        tests = self.project / "tests"
+        tests.mkdir()
+        (tests / "test_fixture.py").write_text("raise AssertionError('fixture failure')", encoding="utf-8")
+        result = await self.execute(batch(("run_tests", "{}")), reply("测试通过"))
+        self.assertEqual(self.last("tool_finished")["status"], "failed")
+        self.assertIn("退出码", self.last("tool_finished")["output"])
+        self.assertEqual(result, "失败")
+        self.assertEqual(self.last("session_ended")["reason"], "failed")
+        self.assertIn("run_tests", self.last("state")["detail"])
 
     async def test_goal_evaluation_error_pauses_and_future_turn_can_verify(self):
         result = await self.execute(reply("已检查"), reply("invalid"), prompt="/goal 验证")

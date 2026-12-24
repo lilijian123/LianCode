@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 
 from liancode.agent import Agent, ModelConnection
-from liancode.memory.context import size
+from liancode.memory.context import context, size
 from liancode.storage import Store
 
 
@@ -53,6 +53,95 @@ class ModelBudgetTests(unittest.IsolatedAsyncioTestCase):
 
     def windows(self):
         return [row["data"] for row in self.store.events(self.task, "context_window")]
+
+    def test_oversized_batch_leaves_notice_when_even_call_ids_cannot_fit(self):
+        user = {"role": "user", "content": "读文件"}
+        calls = [{"id": str(i), "type": "function", "function": {"name": "read_file", "arguments": "{}"}}
+                 for i in range(20)]
+        history = [user, {"role": "assistant", "content": "", "tool_calls": calls},
+                   *[{"role": "tool", "tool_call_id": call["id"], "content": "已读取"} for call in calls]]
+        messages = context("规则", history, [], 300)
+        self.assertIn("已截断", messages[0]["content"])
+        self.assertIn("20", messages[0]["content"])
+        self.assertEqual(messages[1:], [user])
+        self.assertLess(size(messages), 300)
+
+    async def test_latest_batch_shares_remaining_budget_without_losing_receipts(self):
+        calls = []
+        for index in range(5):
+            name = f"{index}.txt"
+            (self.project / name).write_text(f"开始{index}" + "资料" * 700 + f"末尾{index}", encoding="utf-8")
+            calls.append({"index": index, "id": name, "function": {
+                "name": "read_file", "arguments": json.dumps({"path": name})}})
+
+        def respond(frame):
+            return answer({"tool_calls": calls}) if len(self.frames) == 1 else answer()
+
+        for limit in (4096, 8192, 32768):
+            with self.subTest(limit=limit):
+                self.task = self.store.new_task(str(self.project), "读文件")
+                self.frames.clear()
+                status = await self.run_model(model("test", limit), "阅读这五个文件", respond=respond)
+                self.assertEqual(status, "已完成")
+                first, followup = self.frames
+                self.assertIn(first["messages"][-1], followup["messages"])
+                receipts = [m for m in followup["messages"] if m["role"] == "tool"]
+                self.assertEqual([m["tool_call_id"] for m in receipts], [call["id"] for call in calls])
+                raw = [m for m in self.store.messages(self.task) if m["role"] == "tool"]
+                self.assertEqual(len(raw), 5)
+                for i, receipt in enumerate(receipts):
+                    self.assertIn(f"开始{i}", receipt["content"])
+                    self.assertIn(f"末尾{i}", receipt["content"])
+                    self.assertIn("资料" * 700, raw[i]["content"])
+                    if limit == 32768:
+                        self.assertEqual(receipt, raw[i])
+                    else:
+                        self.assertIn("已截断", receipt["content"])
+                window = self.windows()[-1]
+                self.assertLessEqual(window["input_tokens"] + window["response_reserved"], limit)
+                if limit == 8192:
+                    self.assertGreater(len(receipts[0]["content"]), 800)
+
+    async def test_4k_loads_only_requested_extra_tools_and_keeps_disabled_tools_hidden(self):
+        self.store.save("disabled_tools", "create_pptx", True)
+        self.store.save("workbench", "mcp_enabled", False)
+
+        def respond(frame):
+            if len(self.frames) == 1:
+                return answer({"tool_calls": [{"index": 0, "id": "load", "function": {
+                    "name": "discover_tools", "arguments": '{"names":["create_docx","todo_list"]}'}}]})
+            return answer()
+
+        status = await self.run_model(model("small", 4096), respond=respond)
+        self.assertEqual(status, "已完成")
+        first, second = [{item["function"]["name"]: item["function"] for item in frame["tools"]}
+                         for frame in self.frames]
+        self.assertTrue({"read_file", "write_file", "run_tests", "discover_tools"} <= first.keys())
+        self.assertFalse({"create_docx", "todo_list", "team_spawn", "cron_create"} & first.keys())
+        self.assertNotIn("create_pptx", str(first["discover_tools"]))
+        self.assertEqual(second.keys() - first.keys(), {"create_docx", "todo_list"})
+        self.assertNotIn("create_pptx", second)
+        self.assertEqual(self.store.events(self.task, "tool_finished")[0]["data"]["status"], "completed")
+        self.approve.assert_not_awaited()
+
+    async def test_discovery_does_not_grant_disabled_tools_or_leak_into_the_next_run(self):
+        self.store.save("disabled_tools", "create_docx", True)
+
+        def respond(frame):
+            if len(self.frames) <= 2:
+                name = "create_docx" if len(self.frames) == 1 else "team_list"
+                return answer({"tool_calls": [{"index": 0, "id": name, "function": {
+                    "name": "discover_tools", "arguments": json.dumps({"names": [name]})}}]})
+            return answer()
+
+        config = model("normal", 32768)
+        self.assertEqual(await self.run_model(config, respond=respond), "已完成")
+        self.assertEqual(await self.run_model(config), "已完成")
+        names = [{tool["function"]["name"] for tool in frame["tools"]} for frame in self.frames]
+        self.assertEqual(["team_list" in items for items in names], [False, False, True, False])
+        self.assertFalse(any("create_docx" in items for items in names))
+        self.assertEqual([row["data"]["status"] for row in self.store.events(self.task, "tool_finished")],
+                         ["failed", "completed"])
 
     async def test_tool_free_4k_sends_only_visible_messages_without_spurious_compaction(self):
         self.store.add_messages(self.task, [{"role": "user", "content": "上一个问题"},

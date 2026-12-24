@@ -28,6 +28,12 @@ from .hooks import Hooks
 from .recovery import recover_expired_leases
 
 
+CORE_TOOLS = {
+    "list_files", "find_files", "search", "read_file", "edit_file", "write_file",
+    "run_command", "run_tests", "git_status", "git_diff", "load_skill", "delegate", DISCOVER,
+}
+
+
 class RunHalted(Exception):
     """A known non-success result, not a transport or model failure."""
 
@@ -269,7 +275,7 @@ class Agent:
                 status = "failed"
             else:
                 child = agents[name]
-                requested = set(child["tools"]) - {"delegate", DISCOVER}
+                requested = set(child["tools"]) - {"delegate", DISCOVER, "discover_tools"}
                 allowed_names = allowed_tools & requested
                 if mcp and unrestricted:
                     allowed_names.update(mcp.declared(requested))
@@ -346,10 +352,28 @@ class Agent:
             if mcp and direct and (unrestricted or direct[0] in allowed_tools) and (server := mcp.server_for(direct[0])):
                 if direct[0] in await mcp.load({server}):
                     allowed_tools.add(direct[0])
-            if mcp and unrestricted and not direct and action != "/agent":
-                mcp.offer(allowed_tools)
-            model_schemas = (partial(mcp.schemas, allowed_tools, prompt=user_message["content"])
-                             if mcp else tools.schemas(allowed_tools))
+            # Discovery changes the model's view for this run, never the scope of a Skill or delegate.
+            deferred = set()
+            if unrestricted and not direct and action not in ("/agent", "/compact"):
+                if mcp:
+                    mcp.offer(allowed_tools)
+                deferred = allowed_tools - CORE_TOOLS
+                if deferred:
+                    async def discover(arguments):
+                        deferred.difference_update(arguments["names"])
+                        return "下一次请求将附带工具定义：" + "、".join(arguments["names"])
+
+                    tools.add(schema("discover_tools", "按名称加载办公、联网、记忆、计划、工作流和协作等工具的参数定义。", {
+                        "names": {"type": "array", "items": {"type": "string", "enum": sorted(deferred)},
+                                  "minItems": 1, "uniqueItems": True},
+                    }), "工具目录", False, discover)
+                    allowed_tools.add("discover_tools")
+
+            async def model_schemas():
+                specs = (await mcp.schemas(allowed_tools, prompt=user_message["content"])
+                         if mcp else tools.schemas(allowed_tools))
+                return [spec for spec in specs if spec["function"]["name"] not in deferred]
+
             return_tool = partial(tools.invoke, allowed=allowed_tools, return_outcome=True)
             if job_control and capabilities:
                 job_control(capabilities.collaboration.jobs.cancel)
@@ -432,6 +456,8 @@ class Agent:
             if outcome is not None and outcome.status != "completed":
                 tool = direct[0] if direct and direct[0] in BUILTINS else "当前操作"
                 raise RunHalted(outcome.status, f"{tool} 未完成，请查看工具详情。")
+            if issue := tools.completion_issue():
+                raise RunHalted(issue.status, issue.output)
             if direct and capabilities:
                 await capabilities.wait_background()
                 if notes := capabilities.drain():
@@ -623,6 +649,8 @@ class Agent:
                 follow_up = ""
                 if capabilities:
                     stop = await capabilities.before_stop(observed)
+                    if stop.action in ("denied", "failed"):
+                        raise RunHalted(stop.action, stop.reason)
                     if stop.action == "pause":
                         raise RunHalted("paused", stop.reason)
                     if stop.action == "impossible":

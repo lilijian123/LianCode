@@ -294,7 +294,7 @@ class LocalSessionServerTest(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.02)
 
                 events = await asyncio.wait_for(wait_finished(), 5)
-                self.assertEqual(events[-1]["data"]["status"], "已完成")
+                self.assertEqual(events[-1]["data"]["status"], "已拒绝")
                 self.assertEqual([event["data"] for event in events if event["kind"] == "text"],
                                  ["模型回复 已拒绝"])
                 self.assertEqual([event["kind"] for event in events].count("run_started"), 1)

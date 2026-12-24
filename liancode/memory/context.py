@@ -96,10 +96,26 @@ def context(rules, history, schemas, budget):
             selected.append([current])
             continue
         messages = [message for _, message in group]
-        if size(messages) > available:
-            messages = [compact_tool_context(item, 400) for item in messages]
         cost = size(messages)
+        calls = messages[0].get("tool_calls")
+        if cost > available and calls:
+            # Find the largest shared excerpt that fits, including IDs, JSON escaping and arguments.
+            low, high = 4, available * 3
+            while low <= high:
+                limit = (low + high) // 2
+                candidate = [compact_tool_context(item, limit) for _, item in group]
+                candidate_cost = size(candidate)
+                if candidate_cost <= available:
+                    messages, cost = candidate, candidate_cost
+                    low = limit + 1
+                else:
+                    high = limit - 1
         if cost > available:
+            if calls and not selected:
+                notice = f"\n最新一批 {len(calls)} 次工具调用的回执已截断。先核实结果，勿重复执行。"
+                if size(notice) > available:
+                    raise ContextLimit("上下文不足以保留最新工具回执，请缩短输入或调整模型预算")
+                system["content"] += notice
             if not any(row[0] is current for row in selected):
                 selected.append([current])
             break

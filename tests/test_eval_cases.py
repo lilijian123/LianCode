@@ -41,7 +41,7 @@ class EvalCaseTests(unittest.IsolatedAsyncioTestCase):
         case = next(c for c in CASES if c.id == "approved-write")
         with patch.object(Tools, "execute", silent_write):
             grades = await case.run(self.workspace())
-        self.assertTrue(grades["durable_completion"])
+        self.assertFalse(grades["durable_completion"])
         self.assertTrue(grades["persisted_success_receipt"])
         self.assertFalse(grades["exact_file_bytes"])
         self.assertFalse(grades["only_expected_file"])

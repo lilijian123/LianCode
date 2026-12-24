@@ -164,6 +164,7 @@ class Tools:
         self.http_client = http_client
         self.policy = PermissionPolicy(lambda: store.settings(f"permissions:{project}")) if store else PermissionPolicy()
         self._request_approvals: set[tuple[str, str, str, str]] = set()
+        self._completion_results = {}
         self.entries = {}
         for name, (title, fields, approval) in BUILTINS.items():
             self.entries[name] = RegisteredTool(schema(name, title, fields), "内置", approval, None,
@@ -188,6 +189,14 @@ class Tools:
             raise ValueError("路径位于项目目录外")
         return path
 
+    def completion_issue(self):
+        for (kind, path), (name, status) in self._completion_results.items():
+            if status != "completed":
+                return ToolOutcome(f"{name} 未完成，请查看工具详情。", status)
+            if kind == "file" and not path.is_file():
+                return ToolOutcome(f"{name} 的输出文件不存在，请核实执行结果。", "failed")
+        return None
+
     async def invoke(self, name, arguments, allowed=None, call_id=None, *, actor="agent", return_outcome=False):
         reference = uuid4().hex
         started = monotonic()
@@ -197,6 +206,7 @@ class Tools:
         self.event("tool_started", dict(info, arguments=arguments))
         status = "completed"
         result = ""
+        verify = False
         try:
             if not entry or name in self.disabled or (allowed is not None and name not in allowed):
                 raise ValueError("工具不可用或未授权")
@@ -211,6 +221,7 @@ class Tools:
                 validate(arguments)
             if entry.validate is True:
                 arguments = {**defaults, **arguments}
+            verify = self._builtins.get(name) is entry and (name in FILE_WRITES or name == "run_tests")
             if self.hooks:
                 arguments = deepcopy(arguments)
                 updated = await self.hooks.dispatch("PreToolUse", dict(info, arguments=deepcopy(arguments)))
@@ -260,6 +271,11 @@ class Tools:
                 self.event("hook_error", {"hook": "PostToolUse", "name": name, "error": type(error).__name__})
             finally:
                 self.event("tool_finished", dict(report, arguments=arguments))
+        if verify:
+            # A later successful edit or write repairs only the same file. Tests are scoped by directory.
+            target = self.project / info.get("resource", arguments["path"])
+            kind = "file" if name in FILE_WRITES else "tests"
+            self._completion_results[kind, target] = name, status
         result = report["output"]
         error_digest = None
         if len(result) > 12_000:
@@ -291,9 +307,11 @@ class Tools:
                 grants = (PermissionRule("allow", tool=name, action=entry.action, resource=self.project),)
             scope = None
             tests = builtin and name == "run_tests"
+            if tests or (builtin and name in FILE_WRITES):
+                info["resource"] = str(path.relative_to(self.project))
             file_approval = builtin and name in FILE_WRITES and classification == "require-approval"
             if file_approval:
-                permission["resource"] = str(path.relative_to(self.project))
+                permission["resource"] = info["resource"]
                 scope = (actor, name, classification, str(path))
             if tests or file_approval or entry.action == "remote" or self.permission_mode != "ask":
                 self.policy.refresh()

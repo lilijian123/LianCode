@@ -133,7 +133,8 @@ class Capabilities:
 
     async def background_command(self, text, relative):
         path = Path(relative)
-        await self.tools.before_change(None)
+        if self.tools.before_change:
+            await self.tools.before_change(None)
         item = current_work.get()
         output, code = await command(path, text, self.event, item.write if item else None)
         if code:
@@ -377,6 +378,8 @@ class Capabilities:
         notes = "\n".join(filter(None, (self.drain(), await self.advance_teams())))
         if notes:
             return GoalDecision("block", "后台或团队工作已返回，请结合实际记录继续。\n" + notes)
+        if issue := self.tools.completion_issue():
+            return GoalDecision(issue.status, issue.output)
         if self.collaboration.team.pending_requests():
             return GoalDecision("allow")
 
