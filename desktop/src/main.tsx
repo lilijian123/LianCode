@@ -1536,7 +1536,7 @@ function App() {
             </div>
           </form>
           <footer className="compose-status compact-status">
-            <span role="status" title={connected ? status : '正在重连本地服务'}><i className={active && connected ? 'live' : ''}/>
+            <span role="status" data-status={connected ? status : undefined} title={connected ? status : '正在重连本地服务'}><i className={active && connected ? 'live' : ''}/>
               {!connected ? '重连中' : switching ? '切换中' : active && !approval ? '运行中' : status}</span>
             {task !== null && <button className="icon-button" type="button" aria-expanded={transcript} aria-controls="live-tool-panel" aria-keyshortcuts="Control+T"
               aria-label="实时工具详情" title="实时工具详情 (Ctrl+T)" onClick={() => setTranscript(!transcript)}><Terminal size={14}/></button>}

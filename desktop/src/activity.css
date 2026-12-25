@@ -185,8 +185,14 @@ details[open] > summary > .activity-chevron {transform: rotate(180deg);}
 .inspector-body .activity-event-detail, .inspector-body .activity-event-meta {margin: 3px 0 0 20px; color: var(--muted);}
 .inspector-body .activity-event-meta {font-size: 11px; color: var(--faint);}
 .activity-event-detail {white-space: pre-wrap;}
-.turn-tools {display: grid; gap: 4px; margin: 4px 0 8px; justify-items: start;}
-.tool-pill {width: fit-content; max-width: 100%; margin: 0; border-radius: 6px; background: var(--bg-surface);}
-.tool-pill .activity-card-row {padding: 2px 5px; min-height: 24px; gap: 5px;}
+.turn-tools {display: grid; grid-template-columns: minmax(0, 1fr); margin: 6px 0 16px; padding: 4px 6px;
+  background: var(--glass-control); border: 1px solid var(--glass-edge); border-radius: 16px;}
+.tool-pill {margin: 0; border: 0; border-radius: 10px; background: transparent;}
+.tool-pill .activity-card-row {padding: 5px 8px; min-height: 29px; gap: 8px; border-radius: inherit;}
+.tool-pill .activity-card-row:hover, .tool-pill[open] {background: var(--glass-control);}
+.tool-pill .activity-name {font-weight: 500; color: var(--muted);}
+.tool-pill .activity-name code {font-weight: 400; color: var(--muted);}
+.tool-pill .activity-time {color: var(--muted);}
+.tool-pill[data-tool-state="failed"] > summary > .activity-name {color: var(--alert);}
 .tool-pill .activity-status {background: none; padding: 0; color: var(--activity-tone, var(--muted));}
 .tool-pill[open] {width: 100%;}

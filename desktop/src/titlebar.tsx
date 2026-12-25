@@ -67,7 +67,7 @@ export function Titlebar() {
   return <header className="window-titlebar" aria-label="窗口标题栏" data-tauri-frame-tb="">
     <div className="window-titlebar-left" data-tauri-drag-region="" {...dragHandlers}/>
     <div className="window-titlebar-drag" data-tauri-drag-region="" {...dragHandlers}>
-      <span>{error || 'LianCode'}</span>
+      {error && <span role="alert">{error}</span>}
     </div>
     <div className="window-titlebar-controls">
       <button type="button" aria-label="最小化" title="最小化" onClick={() => run(() => windowState.minimize())}><Minus size={14}/></button>

@@ -1,41 +1,55 @@
 .app[hidden] {display: none;}
-.settings-page {display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); height: 100%; background: var(--bg-canvas);}
-.settings-sidebar {display: flex; flex-direction: column; gap: 16px; overflow: auto; padding: 20px 12px; background: var(--bg-sidebar); border-right: 1px solid var(--border-subtle);}
-.settings-back {justify-content: flex-start; align-self: flex-start;}
-.settings-search {display: flex; align-items: center; gap: 6px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-surface); color: var(--muted);}
-.settings-search:focus-within {border-color: var(--border-focus);}
-.settings-search input {min-width: 0; width: 100%; height: 32px; padding: 0; border: 0; background: transparent; box-shadow: none; outline: none;}
-.settings-sidebar nav {display: grid; gap: 3px;}
-.settings-sidebar nav button {display: flex; align-items: center; gap: 9px; border-radius: 7px; padding: 8px; text-align: left; color: var(--muted);}
+.settings-page {display: grid; grid-template-columns: var(--sidebar-width) minmax(0, 1fr); height: 100%;}
+.settings-sidebar, .settings-group:has(> .settings-row, > .settings-card), .provider-card {
+  background: var(--glass-bg);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-edge);
+  border-radius: 20px;
+  box-shadow: var(--glass-shadow);
+}
+.settings-sidebar {display: flex; flex-direction: column; gap: 14px; overflow: auto; margin: 0 0 12px 12px; padding: 14px 10px;}
+.settings-sidebar .settings-back {align-self: flex-start; padding: 6px 10px; font-size: 13px;}
+.settings-search {display: flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid var(--border-subtle); border-radius: 18px; background: var(--glass-control); color: var(--muted);}
+.settings-search:focus-within {border-color: var(--border-focus); box-shadow: 0 0 0 3px var(--bg-active);}
+.settings-search input {min-width: 0; width: 100%; height: 32px; padding: 0; color: var(--text); background: transparent; font-size: 13px;}
+.settings-search input:focus-visible {outline: none;}
+.settings-sidebar nav {display: grid; gap: 4px;}
+.settings-sidebar nav button {display: flex; align-items: center; gap: 9px; border-radius: 16px; padding: 9px; text-align: left; color: var(--muted); font-size: 13px;}
 .settings-sidebar nav button:hover {background: var(--bg-hover); color: var(--text);}
-.settings-sidebar nav button[aria-current] {background: var(--bg-active); color: var(--text);}
-.settings-content {overflow: auto; padding: 26px clamp(14px, 4vw, 52px);}
+.settings-sidebar nav button[aria-current] {background: var(--glass-selection); color: var(--glass-ink); font-weight: 600; box-shadow: var(--shadow);}
+.settings-content {overflow: auto; padding: 16px clamp(18px, 4vw, 52px) 32px;}
 .settings-content-inner {max-width: 760px; margin: 0 auto;}
 .settings-heading {display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px;}
-.settings-heading h1 {margin: 0; font-size: 20px;}
+.settings-heading h1 {margin: 0; font-size: 23px; font-weight: 650; letter-spacing: -.025em;}
 .settings-heading-actions {display: flex; align-items: center; gap: 8px;}
 .settings-saved {display: inline-flex; gap: 4px; align-items: center; color: var(--muted); white-space: nowrap; font-size: 12px;}
-.settings-group {display: grid; gap: 8px; margin-bottom: 18px;}
-.settings-group > h2 {margin: 6px 0 0; font-size: 15px;}
-.settings-card, .settings-row {min-width: 0; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 9px; padding: 12px;}
-.settings-row {display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 58px;}
+.settings-group {display: grid; grid-template-columns: minmax(0, 1fr); margin-bottom: 20px;}
+.settings-group:has(> .settings-row, > .settings-card) {padding: 3px 18px;}
+.settings-group > h2 {margin: 12px 0 8px; font-size: 15px;}
+.settings-card {min-width: 0; padding: 16px;}
+.settings-group > .settings-card {padding-inline: 0;}
+.settings-row + :is(.settings-row, .settings-card) {border-top: 1px solid var(--border-subtle);}
+.settings-row {display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; min-height: 62px;}
 .settings-row > div:first-child {min-width: 0;}
-.settings-row small {display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere;}
-.settings-row strong {font-weight: 550;}
+.settings-row small {display: block; color: var(--muted); font-size: 12px; margin-top: 3px; line-height: 1.45; overflow-wrap: anywhere;}
+.settings-row strong {font-weight: 550; overflow-wrap: anywhere;}
 .settings-control {flex-shrink: 0; max-width: 58%;}
+.settings-control .select-control {max-width: 100%;}
+.settings-control .overlay-trigger {background: var(--glass-control); border-color: var(--border-subtle); padding: 5px 10px;}
 .settings-control details li {margin-bottom: 4px;}
-.settings-control .theme-options {gap: 2px; padding: 3px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-canvas);}
-.settings-control .theme-options button {border-color: transparent; padding: 4px 9px; white-space: nowrap;}
+.settings-control .theme-options {gap: 2px; padding: 3px; border-radius: 18px; background: color-mix(in srgb, var(--text) 7%, transparent);}
+.settings-control .theme-options button {border-color: transparent; border-radius: 16px; padding: 4px 11px; font-size: 13px; white-space: nowrap;}
 .settings-control .theme-options button:hover {background: var(--bg-hover);}
-.settings-control .theme-options button[aria-pressed="true"] {background: var(--bg-active); color: var(--accent);}
+.settings-control .theme-options button[aria-pressed="true"] {background: var(--bg-raised); color: var(--text); box-shadow: var(--shadow); border-color: var(--glass-edge);}
 .settings-actions {display: flex; flex-wrap: wrap; gap: 5px;}
-.settings-switch {appearance: none; display: block; padding: 0; width: 30px; height: 17px; background: var(--bg-hover); border: 1px solid var(--border-subtle); border-radius: 20px; cursor: pointer;}
-.settings-switch::before {content: ''; display: block; width: 11px; height: 11px; margin: 2px; border-radius: 50%; background: var(--muted);}
-.settings-switch:checked {background: var(--bg-active); border-color: var(--border-focus);}
-.settings-switch:checked::before {background: var(--accent); transform: translateX(13px);}
+.settings-control .settings-switch {appearance: none; display: block; padding: 2px; width: 36px; height: 22px; border: none; border-radius: 20px; cursor: pointer; background: color-mix(in srgb, var(--muted) 38%, transparent);}
+.settings-switch::before {content: ''; display: block; width: 18px; height: 18px; border-radius: 50%; background: var(--glass-ink); box-shadow: 0 1px 3px var(--bg-scrim);}
+.settings-control .settings-switch:checked {background: var(--glass-selection);}
+.settings-switch:checked::before {transform: translateX(14px);}
+@media (prefers-reduced-motion: no-preference) {.settings-switch::before {transition: transform 150ms ease;}}
 .settings-switch:focus-visible {outline: 2px solid var(--border-focus); outline-offset: 2px;}
 .settings-card fieldset {border: 0; margin: 0; padding: 0; min-width: 0;}
-.settings-card input:not([type="checkbox"]) {display: block; width: 100%; margin-top: 3px; padding: 7px 8px; color: var(--text); background: var(--bg-canvas); border: 1px solid var(--border-subtle); border-radius: 7px;}
+.settings-card input:not([type="checkbox"]) {display: block; width: 100%; margin-top: 3px; padding: 7px 10px; color: var(--text); background: var(--glass-control); border: 1px solid var(--border-subtle); border-radius: 10px;}
 .settings-card h2 {font-size: 15px; margin-bottom: 8px;}
 .settings-card .providers-toolbar {flex-wrap: wrap;}
 .app[data-density="compact"] .turn + .turn {margin-top: 12px;}

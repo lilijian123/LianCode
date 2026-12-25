@@ -1,11 +1,32 @@
 :root {
-  font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   font-size: 14px;
   color: var(--text);
   background: var(--bg-canvas);
+  --glass-blur: blur(24px) saturate(150%);
+  --glass-bg: linear-gradient(130deg, rgb(255 255 255 / .68), rgb(255 255 255 / .38));
+  --glass-edge: rgb(255 255 255 / .86);
+  --glass-control: rgb(255 255 255 / .58);
+  --glass-shadow: inset 0 1px 1px rgb(255 255 255 / .6), 0 0 0 .5px rgb(36 54 91 / .08),
+    0 2px 5px rgb(36 54 91 / .045), 0 10px 28px rgb(36 54 91 / .065);
+  --glass-selection: linear-gradient(165deg, #2581f7, #055ddc);
+  --glass-ink: #fff;
+  --glass-accent: var(--accent);
+  --glass-tint: rgb(255 255 255 / .76);
+  --glint: rgb(255 255 255 / .64);
+  --wallpaper: radial-gradient(ellipse 55% 64% at 56% 42%, var(--bg-canvas) 12%, transparent 95%),
+    radial-gradient(ellipse 98% 107% at 28% -10%, transparent 79%, color-mix(in srgb, var(--bloom) 34%, transparent) 88%, var(--glint) 88.35%, transparent 94%),
+    radial-gradient(ellipse 83% 81% at 84% 125%, color-mix(in srgb, var(--mist) 50%, transparent) 6%, transparent 69%, var(--glint) 76%, transparent 76.3%),
+    radial-gradient(ellipse 49% 94% at -14% 3%, transparent 72%, var(--glint) 83%, transparent 83.5%),
+    radial-gradient(ellipse 85% 96% at 100% -30%, var(--bloom), transparent 85%),
+    radial-gradient(ellipse 67% 82% at -10% 107%, var(--mist) 5%, transparent 86%),
+    radial-gradient(ellipse 90% 68% at 94% 137%, var(--bloom) 46%, transparent 92%),
+    radial-gradient(ellipse 70% 85% at 0% -20%, var(--mist), transparent 85%), var(--bg-canvas);
 }
 
 :root[data-theme="light"] {
+  --mist: #86caff;
+  --bloom: #b5b9ff;
   --bg-popover: rgb(250 251 253);
   --bg-hover: rgb(235 240 247);
   color-scheme: light;
@@ -36,6 +57,11 @@
 }
 
 :root[data-theme="warm"] {
+  --glass-accent: #b94120;
+  --mist: #ffc8ab;
+  --bloom: #ecd1df;
+  --glass-selection: linear-gradient(160deg, #d8633c, #b83c24);
+  --glass-tint: rgb(255 251 245 / .8);
   --bg-popover: rgb(247 243 232);
   --bg-hover: rgb(238 228 214);
   color-scheme: light;
@@ -66,8 +92,18 @@
 }
 
 :root[data-theme="dark"] {
+  --glass-accent: #77b9ff;
+  --mist: #0b568d;
+  --bloom: #47326e;
+  --glint: rgb(175 216 255 / .085);
+  --glass-bg: linear-gradient(130deg, rgb(54 60 82 / .6), rgb(26 27 40 / .54));
+  --glass-edge: rgb(255 255 255 / .14);
+  --glass-control: rgb(255 255 255 / .085);
+  --glass-shadow: inset 0 1px 1px rgb(255 255 255 / .09), 0 2px 5px rgb(0 0 0 / .1), 0 10px 28px rgb(0 0 0 / .14);
+  --glass-selection: linear-gradient(145deg, #3688f7, #225cd4);
+  --glass-tint: rgb(33 36 49 / .8);
   --bg-popover: rgb(40 40 42);
-  --bg-hover: rgb(51 47 46);
+  --bg-hover: rgb(58 64 79);
   color-scheme: dark;
   --bg-canvas: rgb(26 26 26);
   --bg-sidebar: rgb(32 32 32);
@@ -81,7 +117,7 @@
   --accent: rgb(218 119 86);
   --accent-hover: rgb(239 161 134);
   --accent-text: rgb(36 18 11);
-  --bg-active: rgb(65 44 36);
+  --bg-active: rgb(37 59 93);
   --border-focus: rgb(181 116 94);
   --border-accent: rgb(103 68 56);
   --mark: rgb(67 46 38);
@@ -96,6 +132,16 @@
 }
 
 body {margin: 0;}
+* {scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 30%, transparent) transparent;}
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-theme] {
+    --glass-bg: linear-gradient(var(--bg-raised), var(--bg-raised));
+    --glass-control: var(--bg-surface);
+    --glass-tint: var(--bg-popover);
+    --glass-blur: none;
+    --wallpaper: var(--bg-sidebar);
+  }
+}
 .startup-screen {min-height: 100dvh; display: grid; align-content: center; justify-items: center; gap: 12px; padding: 18px; text-align: center; box-sizing: border-box;}
 .startup-screen p {margin: 0; color: var(--muted);}
 .startup-brand {display: flex; align-items: center; gap: 9px; font-weight: 650; font-size: 23px;}

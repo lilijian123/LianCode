@@ -6,7 +6,7 @@
   border-radius: 5px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  background: var(--bg-surface);
+  background: transparent;
   color: var(--muted);
 }
 .context-gauge:is(:hover, [aria-expanded="true"]) {background: var(--bg-active);}
