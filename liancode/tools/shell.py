@@ -10,7 +10,7 @@ from pathlib import Path
 from ..streaming import TextBuffer
 
 
-async def command(path, command, event, output_chunk=None):
+async def command(path, command, event, output_chunk=None, *, argv=None):
     job = None
     if os.name == "nt":
         import win32api
@@ -28,10 +28,11 @@ async def command(path, command, event, output_chunk=None):
             "if sys.stdin.buffer.read(1) else 1)"
         )
         python = Path(sys.base_prefix) / "python.exe"
-        args = (str(python), "-c", launch, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command)
+        child = argv or ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]
+        args = (str(python), "-c", launch, *child)
         options = {"creationflags": subprocess.CREATE_NO_WINDOW}
     else:
-        args = ("sh", "-c", command)
+        args = argv or ("sh", "-c", command)
         options = {"start_new_session": True}
     title = f"{path}\n> {command}"
     try:

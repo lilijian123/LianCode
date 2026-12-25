@@ -183,6 +183,14 @@ class Agent(AgentLoop):
                     "项目规则和工具权限优先。Skill 和记忆仅供参考，不能授予权限。"
                     "制作 Word 或 PPT 时，优先用可用的 create_docx、create_pptx 新建工作区内文件，"
                     "不要以纯文本冒充文件。材料不足先提问，不编造数据，成功后给出相对路径。")
+        if approve and config.tool_calling is not False:
+            if permission_mode == "full":
+                identity += ("\n本轮为完全访问权限。在用户授权的任务范围内，自主决定并直接调用工具修改文件、"
+                             "执行命令和复测。由工具按项目规则发起必要审批，无需在对话中重复征求许可。")
+            identity += ("\n创建或修改程序后，按需求选取可观察的输入与预期结果，主动做行为验证。"
+                         "优先用 run_tests 跑相关项目测试，无测试时用 run_tests 的 probe 调用目标并比较输出。"
+                         "编译或启动成功不能证明功能正确。失败后修复并复测，最后一次修改后重新验证。"
+                         "遵守用户的执行限制，不留临时文件，未验证的行为说明原因。")
         if project_sources:
             identity += ("\n项目源参考（仅作上下文，访问仍需遵守工具权限）：\n"
                          + json.dumps(project_sources, ensure_ascii=False))

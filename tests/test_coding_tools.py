@@ -120,12 +120,41 @@ class CodingToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(git("rev-parse", "HEAD"), head)
         self.approve.assert_not_awaited()
 
-    async def test_tests_require_explicit_approval_then_reuse_verified_command(self):
+    async def test_full_runs_project_tests_and_repeated_probes_without_saving_consent(self):
+        (self.project / "package.json").write_text('{"scripts":{"test":"echo one"}}')
+        (self.project / "main.py").write_text("x = 1")
+        self.approve.return_value = False
+        tools = self.tools(permission_mode="full")
+        probe = {"path": "main.py", "probe": {"code": "from main import x\nprint(x)", "expected": "1"}}
+        with patch("liancode.tools.registry.command", new=AsyncMock(return_value=("ok", 0))) as command:
+            for args in ({}, probe, probe):
+                result = await tools.invoke("run_tests", args, return_outcome=True)
+                self.assertEqual(result.status, "completed", result.output)
+            command.assert_awaited_once()
+        self.approve.assert_not_awaited()
+        self.assertFalse(self.store.settings("test_approvals"))
+        decisions = [data for kind, data in self.events if kind == "tool_permission"]
+        self.assertEqual([(d["approval"], d["permission_mode"], d["resource"]) for d in decisions],
+                         [("approved_mode", "full", path) for path in (".", "main.py", "main.py")])
+
+    async def test_tests_respect_assist_and_explicit_project_rules(self):
+        (self.project / "main.py").write_text("x = 1")
+        args = {"path": "main.py", "probe": {"code": "from main import x\nprint(x)", "expected": "1"}}
+        self.approve.return_value = False
+        assist = self.tools(permission_mode="assist")
+        self.assertEqual((await assist.invoke("run_tests", args, return_outcome=True)).status, "denied")
+        full = self.tools(permission_mode="full")
+        for policy in ("ask", "deny"):
+            self.store.save(f"permissions:{self.project}", "run_tests", policy)
+            self.assertEqual((await full.invoke("run_tests", args, return_outcome=True)).status, "denied")
+        self.assertEqual(self.approve.await_count, 2)
+
+    async def test_default_requires_approval_then_reuses_verified_test_command(self):
         manifest = self.project / "package.json"
         manifest.write_text('{"scripts":{"test":"echo one"}}', encoding="utf-8")
         self.approve.return_value = ApprovalChoice.REUSE
         with patch("liancode.tools.registry.command", new=AsyncMock(return_value=("ok", 0))) as command:
-            first = await self.tools(permission_mode="full").invoke("run_tests", {}, return_outcome=True)
+            first = await self.tools().invoke("run_tests", {}, return_outcome=True)
             self.assertEqual(first.status, "completed")
             self.assertIn("npm test", self.approve.await_args.args[0])
             self.assertEqual(command.await_args.args[1], "npm test")
@@ -137,7 +166,7 @@ class CodingToolsTest(unittest.IsolatedAsyncioTestCase):
 
             manifest.write_text('{"scripts":{"test":"echo one","pretest":"echo changed"}}', encoding="utf-8")
             self.approve.return_value = False
-            third = await self.tools(permission_mode="full").invoke("run_tests", {}, return_outcome=True)
+            third = await self.tools().invoke("run_tests", {}, return_outcome=True)
             self.assertEqual(third.status, "denied")
             self.approve.assert_awaited_once()
             self.assertEqual(command.await_count, 2)
@@ -146,6 +175,37 @@ class CodingToolsTest(unittest.IsolatedAsyncioTestCase):
             self.approve.reset_mock()
             self.assertEqual((await self.tools().invoke("run_tests", {}, return_outcome=True)).status, "denied")
             self.approve.assert_not_awaited()
+
+    async def test_probe_rechecks_denial_while_awaiting_approval(self):
+        (self.project / "main.py").write_text("x = 1")
+        async def revoke(_):
+            self.store.save(f"permissions:{self.project}", "run_tests", "deny")
+            return True
+        self.approve.side_effect = revoke
+        result = await self.tools().invoke("run_tests", {"path": "main.py", "probe": {
+            "code": "from main import x\nprint(x)", "expected": "1"}}, return_outcome=True)
+        self.assertEqual(result.status, "denied")
+        self.assertFalse(any(kind == "check" for kind, _ in self.events))
+
+    async def test_probe_rejects_a_constant_print_that_never_uses_the_target(self):
+        (self.project / "main.py").write_text("raise RuntimeError()")
+        result = await self.tools().invoke("run_tests", {"path": "main.py", "probe": {
+            "code": "print('pass')", "expected": "pass"}}, return_outcome=True)
+        self.assertEqual(result.status, "failed")
+
+    async def test_probe_checks_a_cli_in_its_directory_and_never_reuses_approval(self):
+        folder = self.project / "有 空格"
+        folder.mkdir()
+        (folder / "main.py").write_text("import sys\nprint(int(sys.argv[1]) * 2)", encoding="utf-8")
+        tools = self.tools()
+        args = {"path": "有 空格/main.py", "probe": {
+            "code": "import subprocess,sys\nsubprocess.run([sys.executable, target, '7'], check=True)",
+            "expected": "14"}}
+        for _ in range(2):
+            result = await tools.invoke("run_tests", args, return_outcome=True)
+            self.assertEqual(result.status, "completed", result.output)
+        self.assertEqual(self.approve.await_count, 2)
+        self.assertEqual([p.name for p in folder.iterdir()], ["main.py"])
 
     async def test_tests_once_does_not_persist_and_policy_ask_overrides_reuse(self):
         (self.project / "tests").mkdir()

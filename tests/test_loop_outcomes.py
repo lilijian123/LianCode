@@ -33,6 +33,11 @@ def shell(command):
 REMOVE = "Remove-Item -LiteralPath" if os.name == "nt" else "rm --"
 
 
+def probe(expected="6", path="calc.py"):
+    return ("run_tests", json.dumps({"path": path, "probe": {
+        "code": "import runpy\nprint(runpy.run_path(target)['double'](3))", "expected": expected}}))
+
+
 class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         work = tempfile.TemporaryDirectory()
@@ -54,6 +59,121 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
 
     def last(self, kind):
         return self.store.events(self.task, kind)[-1]["data"]
+
+    async def test_full_mode_repairs_and_retests_without_approval_requests(self):
+        self.agent.request = AsyncMock(side_effect=[
+            batch(write_code("def double(n): return n + 1"), probe()),
+            batch(write_code("def double(n): return 2 * n"), probe()), reply("已修复")])
+        result = await self.agent.run(self.task, self.project, self.config, "", "检查",
+                                      lambda *_: None, approve=self.approve, permission_mode="full")
+        self.assertEqual(result, "已完成", self.last("state"))
+        self.assertIn("完全访问权限", self.agent.request.await_args_list[0].args[2][0]["content"])
+        self.assertEqual([r["data"]["status"] for r in self.store.events(self.task, "verification")],
+                         ["failed", "completed"])
+        self.assertFalse(self.store.events(self.task, "approval_requested"))
+        self.approve.assert_not_awaited()
+
+    async def test_single_file_missing_tests_requires_a_fresh_behavior_check(self):
+        self.approve.return_value = True
+        result = await self.execute(
+            batch(write_code("def double(n): return n * 2"), ("run_tests", "{}")),
+            reply("已经完成"), batch(probe()), reply("实测通过"))
+        self.assertEqual(result, "已完成", self.last("state"))
+        self.assertEqual(self.agent.request.await_count, 4)
+        prompt = self.agent.request.await_args_list[0].args[2][0]["content"]
+        self.assertIn("行为验证", prompt)
+        followup = self.agent.request.await_args_list[2].args[2][-1]
+        self.assertIn("calc.py", followup["content"])
+        self.assertIn("probe", followup["content"])
+        evidence = self.last("verification")
+        self.assertEqual((evidence["kind"], evidence["target"], evidence["status"], evidence["exit_code"]),
+                         ("behavior", "calc.py", "completed", 0))
+        self.assertEqual(evidence["tool_id"], self.last("tool_finished")["id"])
+        self.assertEqual(sorted(p.name for p in self.project.iterdir()), ["calc.py"])
+        self.assertIn("runpy.run_path", str(self.approve.await_args.args[0]))
+        self.assertNotIn("probe", str(evidence))
+
+    async def test_failed_observation_with_exit_zero_is_repaired_and_retested(self):
+        self.approve.return_value = True
+        result = await self.execute(
+            batch(write_code("def double(n): return n + 1"), probe()), reply("没问题"),
+            batch(write_code("def double(n): return 2 * n"), probe()), reply("已修复"))
+        self.assertEqual(result, "已完成", self.last("state"))
+        events = [row["data"] for row in self.store.events(self.task, "verification")]
+        self.assertEqual([(e["status"], e["exit_code"]) for e in events], [("failed", 0), ("completed", 0)])
+        receipts = self.store.events(self.task, "tool_finished")
+        self.assertIn("实际", receipts[1]["data"]["output"])
+        self.assertIn("4", receipts[1]["data"]["output"])
+        self.assertIn("修复", self.agent.request.await_args_list[2].args[2][-1]["content"])
+
+    async def test_detecting_no_test_runner_before_writing_does_not_poison_later_probes(self):
+        self.approve.return_value = True
+        result = await self.execute(batch(("run_tests", "{}")), batch(write_code("def double(n): return 2*n")),
+                                    batch(probe("7")), batch(probe()), reply("已验证"))
+        self.assertEqual(result, "已完成", self.last("state"))
+        self.assertEqual([r["data"]["status"] for r in self.store.events(self.task, "verification")],
+                         ["unavailable", "failed", "completed"])
+
+    async def test_probe_cannot_hide_a_real_failed_project_test(self):
+        self.approve.return_value = True
+        tests = self.project / "tests"
+        tests.mkdir()
+        (tests / "test_failure.py").write_text("raise AssertionError('wrong')")
+        result = await self.execute(batch(write_code("def double(n): return n * 2"),
+                                          ("run_tests", "{}"), probe()), reply("通过"))
+        self.assertEqual(result, "失败", self.last("state"))
+        self.assertIn("run_tests", self.last("state")["detail"])
+
+    async def test_rewrite_and_arbitrary_command_invalidate_completion_and_retries_are_bounded(self):
+        self.approve.return_value = True
+        result = await self.execute(
+            batch(write_code("def double(n): return 2 * n"), probe()),
+            batch(write_code("def double(n): return n"), ("run_command", '{"path":".","command":"echo passed"}')),
+            reply("已通过"), reply("已经通过"), reply("还是通过"))
+        self.assertEqual(result, "已暂停", self.last("state"))
+        self.assertIn("未验证", self.last("state")["detail"])
+        self.assertEqual(self.agent.request.await_count, 5)
+        self.assertEqual(len(self.store.events(self.task, "verification")), 1)
+
+    async def test_denied_probe_never_runs_or_reprompts(self):
+        self.approve.side_effect = [True, False]
+        result = await self.execute(batch(write_code("pass"), probe()), reply("没有执行"))
+        self.assertEqual(result, "已拒绝", self.last("state"))
+        self.assertEqual(self.last("verification")["status"], "denied")
+        self.assertIsNone(self.last("verification")["exit_code"])
+        self.assertFalse(self.store.events(self.task, "check"))
+        self.assertEqual(self.store.messages(self.task)[-1]["content"], "没有执行")
+
+    async def test_failed_behavior_is_not_hidden_by_a_different_file_or_by_retry_exhaustion(self):
+        self.approve.return_value = True
+        result = await self.execute(
+            batch(write_code("def double(n): return 4"), probe(),
+                  write_code("def double(n): return 6", "ok.py"), probe(path="ok.py")),
+            reply("完成"), reply("完成"), reply("完成"))
+        self.assertEqual(result, "失败")
+        self.assertIn("calc.py", self.last("state")["detail"])
+        self.assertEqual(len(self.store.events(self.task, "verification_requested")), 2)
+
+    async def test_rejected_check_takes_priority_over_repair_after_a_failure(self):
+        self.approve.side_effect = [True, True, True, False]
+        result = await self.execute(batch(write_code("def double(n): return 4"), probe(),
+                                          write_code("pass", "other.py"), probe(path="other.py")), reply("已拒绝"))
+        self.assertEqual(result, "已拒绝", self.last("state"))
+        self.assertFalse(self.store.events(self.task, "verification_requested"))
+
+    async def test_project_tests_only_cover_edits_in_their_own_directory(self):
+        self.approve.return_value = True
+        tests = self.project / "part/tests"
+        tests.mkdir(parents=True)
+        (tests / "test_x.py").write_text("import unittest\nclass T(unittest.TestCase):\n def test_ok(self): pass")
+        result = await self.execute(batch(write_code("x = 1", "part/x.py"), write_code("def double(n): return 2*n"),
+                                          ("run_tests", '{"path":"part"}')), reply("完成"), batch(probe()), reply("通过"))
+        self.assertEqual(result, "已完成", self.last("state"))
+        feedback = self.agent.request.await_args_list[2].args[2][-1]["content"]
+        self.assertIn("calc.py", feedback)
+        self.assertNotIn("x.py", feedback)
+        self.assertEqual([e["data"]["kind"] for e in self.store.events(self.task, "verification")],
+                         ["project", "behavior"])
 
     async def test_background_command_runs_with_diff_baseline_disabled(self):
         self.store.save("workbench", "diff_baseline", False)
@@ -124,6 +244,14 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["data"]["status"] for e in self.store.events(self.task, "tool_finished")],
                          ["completed", "completed", "completed"])
         self.assertEqual(result, "已完成", self.last("state"))
+        self.assertFalse(self.store.events(self.task, "verification_requested"))
+
+    async def test_cleanup_keeps_verification_for_remaining_source(self):
+        self.approve.return_value = True
+        result = await self.execute(batch(write_code("def double(n): return n * 2"), write_code("pass", "scratch.py")),
+                                    batch(shell(f"{REMOVE} scratch.py")), reply("完成"), batch(probe()), reply("通过"))
+        self.assertEqual(result, "已完成", self.last("state"))
+        self.assertEqual(self.last("verification_requested")["files"], ["calc.py"])
 
     async def test_failed_cleanup_is_not_excused_by_a_later_successful_command(self):
         self.approve.return_value = True

@@ -25,7 +25,7 @@ def _identity(value):
 def _read_cohort(report):
     if (not isinstance(report, dict) or type(report.get("schema_version")) is not int
             or report["schema_version"] != 1 or type(report.get("protocol_version")) is not int
-            or report["protocol_version"] < 1 or report.get("profile") != "offline-fixture"):
+            or report["protocol_version"] < 1 or report.get("profile") not in ("offline-fixture", "live-programming")):
         raise ValueError("不支持的 Eval 报告版本或评测模式")
     planned, seen = report.get("planned"), report.get("results")
     if (not isinstance(planned, list) or not 1 <= len(planned) <= _MAX_ARMS
@@ -61,6 +61,9 @@ def _grade(rows, side):
 def compare_reports(baseline, candidate):
     base_protocol, base = _read_cohort(baseline)
     next_protocol, new = _read_cohort(candidate)
+    if baseline["profile"] != candidate["profile"] or (baseline["profile"] == "live-programming" and
+            (not baseline.get("model") or baseline["model"] != candidate.get("model"))):
+        raise ValueError("两份报告的评测模式或模型不同，不能配对")
     if base_protocol != next_protocol or base.keys() != new.keys():
         raise ValueError("两份报告的评测协议或计划不同，不能配对")
     counts = dict.fromkeys(_OUTCOMES, 0)
@@ -78,7 +81,7 @@ def compare_reports(baseline, candidate):
                       "reason_code": reason})
     baseline_pass = counts["stable_pass"] + counts["regression"]
     candidate_pass = counts["stable_pass"] + counts["improvement"]
-    return {"schema_version": 1, "profile": "offline-fixture", "protocol_version": base_protocol,
+    return {"schema_version": 1, "profile": baseline["profile"], "protocol_version": base_protocol,
             "counts": counts, "pairs": pairs, "headline": None if counts["blocked"] else {
                 "planned": len(pairs), "baseline_pass": baseline_pass, "candidate_pass": candidate_pass,
                 "pass_delta": candidate_pass - baseline_pass}}
@@ -93,7 +96,7 @@ def _load(path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="配对比较两次 LianCode 离线行为评测")
+    parser = argparse.ArgumentParser(description="配对比较两次 LianCode 行为评测")
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--json", action="store_true", help="输出用于脚本的 JSON")

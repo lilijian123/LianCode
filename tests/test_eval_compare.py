@@ -20,6 +20,14 @@ def report(*rows):
 
 
 class EvalComparisonTests(unittest.TestCase):
+    def test_programming_pairs_require_same_profile_and_model(self):
+        offline = report(run("render-points", 1, "pass"))
+        live = dict(offline, profile="live-programming", model="fixture")
+        self.assertEqual(compare_reports(live, live)["profile"], "live-programming")
+        for other in (offline, dict(live, model="another")):
+            with self.assertRaises(ValueError):
+                compare_reports(live, other)
+
     def test_exact_pairs_ignore_report_order(self):
         a = report(run("file-write", 1, "pass"), run("file-write", 2, "fail"), run("reload", 1, "pass"))
         b = report(run("reload", 1, "pass"), run("file-write", 2, "pass"), run("file-write", 1, "fail"))

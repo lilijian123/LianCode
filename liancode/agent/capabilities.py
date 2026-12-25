@@ -27,6 +27,7 @@ class Capabilities:
         self.cooperating_writer = cooperating_writer
         self.task, self.active_work = task, active_work
         self.goal = GoalController(agent.store, task, event)
+        self.verification_retries = 0
         self.collaboration = Collaboration(agent.store, str(task), project, self.planning, active_work)
         if recover:
             self.collaboration.jobs.recover()
@@ -382,7 +383,21 @@ class Capabilities:
         notes = "\n".join(filter(None, (self.drain(), await self.advance_teams())))
         if notes:
             return GoalDecision("block", "后台或团队工作已返回，请结合实际记录继续。\n" + notes)
-        if issue := self.tools.completion_issue():
+        issue = self.tools.completion_issue()
+        if self.tools.pending_checks and (not issue or issue.test_failed):
+            files = sorted(p.relative_to(self.project).as_posix() for p in self.tools.pending_checks)
+            targets = "、".join(files)
+            if self.verification_retries >= 2:
+                if issue:
+                    return GoalDecision("failed", issue.output)
+                return GoalDecision("pause", f"最新修改仍未验证。{targets}")
+            self.verification_retries += 1
+            self.event("verification_requested", {"files": files, "attempt": self.verification_retries})
+            detail = issue.output + "请根据实际输出修复并复测。" if issue else "最后一次修改后缺少行为验证。"
+            return GoalDecision("block", f"{detail}待验证文件 {targets}。请运行相关 run_tests，无测试入口时"
+                                "用 run_tests(path=目标文件, probe={code, expected}) 对比实际与预期输出。"
+                                "遵守执行限制，无法验证时说明原因。")
+        if issue:
             return GoalDecision(issue.status, issue.output)
         if self.collaboration.team.pending_requests():
             return GoalDecision("allow")

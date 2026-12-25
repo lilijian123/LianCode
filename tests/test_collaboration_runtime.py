@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from liancode.collaboration import BackgroundJobs, Collaboration, CronScheduler, Teams, Worktrees
 from liancode.orchestration import Planning
@@ -279,6 +279,27 @@ class CollaborationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("queued", await registry.invoke("background_start", arguments))
         await asyncio.gather(*runtime.jobs.workers.values())
         self.assertEqual(outputs, [("run tests", str(self.root.resolve()))])
+
+    async def test_full_runs_background_commands_unless_project_rules_intervene(self):
+        project = self.root.resolve()
+        approve = AsyncMock(return_value=False)
+        run = AsyncMock(return_value="done")
+        runtime = Collaboration(self.store, "s", project, Planning(self.store, project, 1))
+        tools = Tools(project, approve, lambda *_: None, self.store, permission_mode="full")
+        runtime.register(tools, approve, run_command=run)
+        args = {"label": "tests", "command": "npm test", "path": "."}
+        self.assertIn("queued", await tools.invoke("background_start", args))
+        await asyncio.gather(*runtime.jobs.workers.values())
+        approve.assert_not_awaited()
+        self.assertIn("磁盘级", await tools.invoke("background_start", dict(args, command="diskpart")))
+        for name in ("run_command", "background_start"):
+            for rule in ("ask", "deny"):
+                self.store.save(f"permissions:{project}", name, rule)
+                result = await tools.invoke("background_start", args, return_outcome=True)
+                self.assertEqual(result.status, "denied")
+            self.store.save(f"permissions:{project}", name, "allow")
+        self.assertEqual(approve.await_count, 2)
+        run.assert_awaited_once_with("npm test", str(project))
 
     async def test_worktree_binding_persists_one_task_for_canonical_path(self):
         worktrees = Worktrees(self.store, "scope", self.root)

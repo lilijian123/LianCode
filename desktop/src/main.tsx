@@ -79,9 +79,9 @@ const errorLabels: Record<string, string> = {
 };
 
 const permissionModes = {
-  ask: {label: '请求批准', icon: ShieldQuestion, description: '需要批准的操作由你确认'},
-  assist: {label: '帮我批准', icon: ShieldCheck, description: '自动批准工作区内符合规则的文件修改，其他操作仍可能询问'},
-  full: {label: '完全访问权限', icon: ShieldAlert, description: '自动通过常规审批。明确禁止和项目权限规则继续生效'},
+  ask: {label: '请求批准', icon: ShieldQuestion, description: '修改文件、运行命令和测试前由你确认'},
+  assist: {label: '帮我批准', icon: ShieldCheck, description: '自动修改工作区内的常规文件，命令和测试仍需批准'},
+  full: {label: '完全访问权限', icon: ShieldAlert, description: '自动修改文件，以当前账户运行命令、测试和临时脚本。项目规则优先'},
 };
 type PermissionMode = keyof typeof permissionModes;
 type WorkspaceMenu = {point: Anchor; project: string; task?: Task};
@@ -871,7 +871,7 @@ function App() {
     const id = crypto.randomUUID();
     try {
       if (active && destination !== null) {
-        await request({op: activeMode, task: destination, prompt: text});
+        await request({op: activeMode, task: destination, prompt: text, permission_mode: permissionMode});
         if (watching.current === destination) returnToTail();
         history.current = null;
         setPrompt(previous => previous.trim() === text ? '' : previous);

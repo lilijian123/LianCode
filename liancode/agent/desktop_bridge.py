@@ -184,6 +184,11 @@ class DesktopSessionServer(LocalSessionServer):
             self.store.event(task, run, "rollback_applied", {"run": run, "files": files})
         return {"ok": True, "files": files}
 
+    def _submit_input(self, task, item):
+        # This runs in a fresh Context, isolated from the previous submission.
+        desktop_permission_mode.set(item.get("permission_mode", "ask"))
+        return super()._submit_input(task, item)
+
     def _submission_hash(self, prompt, request):
         mode = desktop_permission_mode.get()
         attachments = desktop_attachments.get()
@@ -342,10 +347,12 @@ class DesktopSessionServer(LocalSessionServer):
                 return {"ok": False, "error": "model_not_found"}
             self.store.save("conversation_models", str(task), name)
             return {"ok": True}
-        if operation == "submit":
+        if operation in ("submit", "queue", "steer"):
             mode = request.get("permission_mode", "ask")
             if mode not in ("ask", "assist", "full"):
                 return {"ok": False, "error": "invalid_request"}
+            if operation != "submit":
+                return self._request(request, input_permission=mode)
             name = request.get("model")
             if "model" in request and not self._has_model(name):
                 return {"ok": False, "error": "model_not_found"}

@@ -190,20 +190,22 @@ class LocalSessionServer:
             return [message for _, message in applied]
         return read
 
+    def _submit_input(self, task, item):
+        return self._request({"op": "submit", "task": task, "prompt": item["prompt"], "request_id": item["id"]})
+
     def _start_next(self, task):
         inputs = self.store.session_inputs(task)
         next_input = next((item for item in inputs if item["kind"] == "queue"), None)
         if next_input is None:
             return {"ok": True, "started": False}
-        result = Context().run(self._request, {"op": "submit", "task": task,
-                                                 "prompt": next_input["prompt"], "request_id": next_input["id"]})
+        result = Context().run(self._submit_input, task, next_input)
         if not result["ok"]:
             return result
         self.store.save("session_inputs", str(task), [item for item in inputs if item["id"] != next_input["id"]])
         self.store.event(task, None, "session_input_applied", {"id": next_input["id"], "kind": "queue"})
         return {"ok": True, "started": True}
 
-    def _request(self, request):
+    def _request(self, request, *, input_permission=None):
         operation = request.get("op")
         if operation == "ping":
             return {"ok": True}
@@ -267,10 +269,14 @@ class LocalSessionServer:
             prompt = request.get("prompt")
             if not isinstance(prompt, str) or not prompt.strip():
                 return {"ok": False, "error": "invalid_request"}
+            item = {"id": token_urlsafe(), "kind": operation, "prompt": prompt}
+            if "permission_mode" in request:
+                if input_permission is None:
+                    return {"ok": False, "error": "invalid_request"}
+                item["permission_mode"] = input_permission
             if active is None:
-                return Context().run(self._request, {"op": "submit", "task": task, "prompt": prompt,
-                                                     "request_id": token_urlsafe()})
-            item = {"id": token_urlsafe(), "kind": operation, "prompt": prompt.strip()}
+                return Context().run(self._submit_input, task, item)
+            item["prompt"] = prompt.strip()
             inputs = self.store.session_inputs(task)
             self.store.save("session_inputs", str(task), [*inputs, item])
             self.store.event(task, None, "session_input_pending", {"id": item["id"], "kind": operation})

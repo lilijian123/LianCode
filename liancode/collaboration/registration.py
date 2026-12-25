@@ -41,9 +41,11 @@ class Collaboration:
             target = registry.path(path)
             if not command.strip():
                 raise ValueError("后台命令不能为空")
-            risk = "子进程使用当前账户权限，可访问项目外资源。"
-            await require_approval(ApprovalPrompt(f"启动后台命令\n{target}\n命令：{command}\n{risk}",
-                {"kind": "command", "target": str(target), "command": command, "risk": risk}), "后台命令未获批准")
+            if (registry.permission_mode != "full" or approve is None
+                    or registry.policy.asks_each_time("background_start") or registry.policy.asks_each_time("run_command")):
+                risk = "子进程使用当前账户权限，可访问项目外资源。"
+                await require_approval(ApprovalPrompt(f"启动后台命令\n{target}\n命令：{command}\n{risk}",
+                    {"kind": "command", "target": str(target), "command": command, "risk": risk}), "后台命令未获批准")
             async def execute():
                 return await run_command(command, str(target))
 
@@ -95,7 +97,7 @@ class Collaboration:
 
         fields_id = {"key": "记录 ID"}
         if run_command is not None:
-            definition("background_start", "审批后将慢命令交给后台任务", {
+            definition("background_start", "将耗时命令交给后台任务", {
                 "label": "任务名称", "command": "Shell 命令", "path": "项目内相对工作目录",
             }, start_background, True)
         definition("background_list", "查看当前会话后台任务的状态", {}, self.jobs.list)

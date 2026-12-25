@@ -1,9 +1,12 @@
 """Network lookups and discovery of project test commands."""
 
+import asyncio
 import json
+import tempfile
 import tomllib
 from hashlib import sha256
 from os import getenv
+from pathlib import Path
 from urllib.parse import urljoin
 
 import httpx
@@ -11,6 +14,64 @@ from markdownify import MarkdownConverter
 
 from .classifier import classify_action
 from .permissions import PermissionDenied
+from .shell import command
+
+
+class NoTestRunner(ValueError):
+    pass
+
+
+# Observe the target at runtime so a probe that simply prints the expected answer cannot pass.
+_PROBE = """\
+import os, shlex, sys
+from pathlib import Path
+sys.path.insert(0, os.getcwd())
+target = sys.argv.pop()
+_target = Path(target).resolve()
+_marker = Path(__file__).with_suffix(".observed")
+
+def _observe(event, args):
+    if event == "exec":
+        names = [args[0].co_filename]
+    elif event == "subprocess.Popen":
+        names = args[1]
+        if isinstance(names, str):
+            names = [n.strip('"') for n in shlex.split(names, posix=False)]
+    elif event == "open" and _target.suffix not in (".py", ".pyw"):
+        names = [args[0]]
+    else:
+        return
+    if any(isinstance(n, str) and Path(n).name == _target.name and Path(n).resolve() == _target for n in names):
+        _marker.touch()
+
+sys.addaudithook(_observe)
+"""
+
+
+async def run_probe(target, probe, event, output_chunk):
+    """Run an approved, one-off Python check beside the target without adding a project file."""
+    chunks = []
+
+    def observe(text):
+        chunks.append(text)
+        output_chunk(text)
+
+    with tempfile.TemporaryDirectory(prefix="liancode-check-") as folder:
+        script = Path(folder) / "check.py"
+        script.write_text(_PROBE + probe["code"], encoding="utf-8")
+        try:
+            async with asyncio.timeout(30):
+                output, code = await command(target.parent, f"验证 {target.name}", event, observe,
+                                             argv=["python", "-B", "-X", "utf8", str(script), target.name])
+        except TimeoutError:
+            return "行为验证超过 30 秒，已停止。", None, False
+        if code == 0 and not script.with_suffix(".observed").exists():
+            return output + "\n未观察到目标执行。请导入目标模块、用 runpy.run_path(target) 或通过子进程调用。", code, False
+    actual = "".join(chunks).replace("\r\n", "\n").rstrip("\n")
+    expected = probe["expected"].replace("\r\n", "\n").rstrip("\n")
+    passed = code == 0 and actual == expected
+    output += f"\n行为验证{'通过' if passed else '失败'}，预期 {expected!r}，实际 {actual[:500]!r}"
+    return output, code, passed
 
 
 def http_url(value):
@@ -137,6 +198,6 @@ def detect_tests(path):
     elif (path / "tests").is_dir() and any((path / "tests").glob("test*.py")):
         runner, command = "unittest", "python -m unittest discover -s tests"
     else:
-        raise ValueError("没有识别到测试入口。可使用运行命令工具指定测试命令。")
+        raise NoTestRunner("没有识别到测试入口。请用 run_tests(path=目标文件, probe={code, expected}) 验证行为。")
     fingerprint = sha256(b"\0".join(file.read_bytes() for file in files)).hexdigest()
     return runner, command, "", fingerprint

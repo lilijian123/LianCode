@@ -20,7 +20,7 @@ from jsonschema import Draft202012Validator, ValidationError
 
 from ..memory.project import MEMORY_KINDS, memory_excerpt, prepare_project_memory, read_project_memories, save_project_memory
 from .classifier import classify_action
-from .coding import detect_tests, fetch_url, web_search
+from .coding import NoTestRunner, detect_tests, fetch_url, run_probe, web_search
 from .git import GIT_TOOLS, inspect_git
 from .office import OFFICE_SUFFIXES, OFFICE_TOOLS, create_office, office_amount, office_outline, office_path, office_text
 from .permissions import (
@@ -47,8 +47,14 @@ BUILTINS = {
     }, True),
     "write_file": ("创建或替换 UTF-8 文本文件", {"path": "文件相对路径", "text": "完整文件内容"}, True),
     "run_command": ("运行命令，可用于构建和测试", {"command": "完整命令", "path": "工作目录相对路径"}, True),
-    "run_tests": ("检测并运行项目测试，首次执行前确认命令", {
-        "path": {"type": "string", "default": ".", "description": "工作目录相对路径"},
+    "run_tests": ("path 为目录时运行项目测试。无测试时 path 指向文件，probe 用临时 Python 检验实际行为。", {
+        "path": {"type": "string", "default": "."},
+        "probe": {"type": ["object", "null"], "default": None, "required": ["code", "expected"],
+                  "properties": {
+                      "code": {"type": "string", "minLength": 1,
+                               "description": "在文件所在目录执行，target 为文件名。调用程序或函数并打印实际值。"},
+                      "expected": {"type": "string", "minLength": 1, "description": "预期输出，忽略末尾换行"},
+                  }, "additionalProperties": False},
     }, True),
     "web_search": ("通过配置的 SearXNG 搜索公开网页", {
         "query": {"type": "string", "minLength": 1}, "limit": {"type": "integer", "minimum": 1, "maximum": 15, "default": 5},
@@ -82,6 +88,8 @@ BUILTIN_ACTIONS = {
 }
 
 FILE_WRITES = frozenset({"edit_file", "write_file", *OFFICE_TOOLS})
+CODE_SUFFIXES = frozenset(".py .pyw .js .mjs .cjs .ts .tsx .jsx .vue .html .css .java .kt .go .rs .c .cc .cpp .h .hpp "
+                          ".cs .swift .rb .php .lua .sh .ps1 .bat .cmd .sql .jl".split())
 
 ASSIST_EXCLUDED_PATHS = EXCLUDED | {".harness", ".liancode"}
 
@@ -122,11 +130,19 @@ def _same_arguments(original, updated):
 
 
 @dataclass
+class CompletionIssue:
+    status: str
+    output: str
+    test_failed: bool = False
+
+
+@dataclass
 class ToolOutcome:
     output: str
     status: Literal["completed", "failed", "denied", "cancelled", "paused"]
     error_digest: bytes | None = None
     resource: str | None = None
+    exit_code: int | None = None
 
 
 class ApprovalDenied(Exception):
@@ -166,6 +182,7 @@ class Tools:
         self.policy = PermissionPolicy(lambda: store.settings(f"permissions:{project}")) if store else PermissionPolicy()
         self._request_approvals: set[tuple[str, str, str, str]] = set()
         self._completion_results = {}
+        self.pending_checks = set()
         self.entries = {}
         for name, (title, fields, approval) in BUILTINS.items():
             self.entries[name] = RegisteredTool(schema(name, title, fields), "内置", approval, None,
@@ -191,12 +208,20 @@ class Tools:
         return path
 
     def completion_issue(self):
+        failed_test = None
         for (kind, path), (name, status) in self._completion_results.items():
+            if kind == "unavailable":
+                if not self.pending_checks:
+                    failed_test = CompletionIssue("failed", "run_tests 没有找到测试入口。")
+                continue
+            if name == "run_tests" and status == "failed":
+                failed_test = CompletionIssue(status, f"run_tests 验证失败，目标 {path.relative_to(self.project)}。", True)
+                continue
             if status != "completed":
-                return ToolOutcome(f"{name} 未完成，请查看工具详情。", status)
+                return CompletionIssue(status, f"{name} 未完成，请查看工具详情。")
             if kind == "file" and not path.is_file():
-                return ToolOutcome(f"{name} 的输出文件不存在：{path.relative_to(self.project)}", "failed")
-        return None
+                return CompletionIssue("failed", f"{name} 的输出文件不存在：{path.relative_to(self.project)}")
+        return failed_test
 
     async def invoke(self, name, arguments, allowed=None, call_id=None, *, actor="agent", return_outcome=False):
         reference = uuid4().hex
@@ -208,6 +233,8 @@ class Tools:
         status = "completed"
         result = ""
         verify = False
+        missing_runner = False
+        exit_code = None
         try:
             if not entry or name in self.disabled or (allowed is not None and name not in allowed):
                 raise ValueError("工具不可用或未授权")
@@ -237,6 +264,7 @@ class Tools:
                     arguments = deepcopy({**defaults, **replacement})
             if entry.action is None:
                 # Legacy registrations with their own approval continue through the existing policy.
+                self.policy.refresh()
                 needs_approval = self.policy.check(name, arguments, entry.approval) and not entry.approval
                 if needs_approval:
                     path = self.path(arguments["path"]) if "path" in arguments else self.project
@@ -249,8 +277,12 @@ class Tools:
             outcome = await run()
             if isinstance(outcome, ToolOutcome):
                 status, result = outcome.status, outcome.output
+                exit_code = outcome.exit_code
             else:
                 result = outcome
+        except NoTestRunner as error:
+            status, result = "failed", str(error)
+            missing_runner = True
         except (ApprovalDenied, PermissionDenied) as error:
             status, result = "denied", str(error)
         except asyncio.CancelledError:
@@ -273,9 +305,26 @@ class Tools:
             finally:
                 self.event("tool_finished", dict(report, arguments=arguments))
         if verify:
-            # A later successful edit or write repairs only the same file. Tests are scoped by directory.
-            target = self.project / info.get("resource", arguments["path"])
-            kind = "file" if name in FILE_WRITES else "tests"
+            resource = info.get("resource", arguments["path"])
+            target = self.project / resource
+            if name in FILE_WRITES:
+                kind = "file"
+                if status == "completed" and target.suffix.lower() in CODE_SUFFIXES:
+                    self.pending_checks.add(target)
+            else:
+                kind = "behavior" if arguments.get("probe") else "project"
+                covered = (self.pending_checks & {target} if kind == "behavior" else
+                           {p for p in self.pending_checks if p.is_relative_to(target)})
+                if status == "completed":
+                    self.pending_checks.difference_update(covered)
+                    # Discovery without a test entry is not a failed suite. Only clear that discovery.
+                    for directory in (target, *target.parents):
+                        self._completion_results.pop(("unavailable", directory), None)
+                self.event("verification", {"tool_id": reference, "kind": kind, "target": resource,
+                                            "status": "unavailable" if missing_runner else status, "exit_code": exit_code,
+                                            "files": sorted(p.relative_to(self.project).as_posix() for p in covered)})
+                if missing_runner:
+                    kind = "unavailable"
             self._completion_results[kind, target] = name, status
         result = report["output"]
         error_digest = None
@@ -284,7 +333,7 @@ class Tools:
             if return_outcome and status != "completed":
                 error_digest = hashlib.sha256(result.encode("utf-8", errors="surrogatepass")).digest()
             result = result[:9_000] + f"\n[输出过长，完整工具结果 {reference}]\n" + result[-3_000:]
-        return ToolOutcome(result, status, error_digest, info.get("resource")) if return_outcome else result
+        return ToolOutcome(result, status, error_digest, info.get("resource"), exit_code) if return_outcome else result
 
     async def _authorize(self, entry, arguments, actor, info):
         # Keep the approved arguments private to this invocation across the await.
@@ -335,55 +384,43 @@ class Tools:
 
             permission["reason"] = "preparation_failed"
             if tests:
-                try:
-                    plan = detect_tests(path)
-                except PermissionDenied:
-                    permission.update(decision="blocked", classification="never", reason="never")
-                    raise
-                runner, command_text, scripts, fingerprint = plan
-                scope = "shared" if scripts else str(path)
-                known = f"{runner}:{scope}:{command_text}:{fingerprint}"
-                if not ask_each_time and self.store and self.store.settings("test_approvals").get(known):
-                    permission.update(reason="remembered_test", approval="reused_test")
+                probe = arguments.get("probe")
+                if probe:
+                    if not path.is_file():
+                        raise ValueError("probe 的 path 必须指向项目文件")
+                    risk = "临时 Python 脚本以当前账户运行，30 秒超时。"
+                    command_text = f"python -B -X utf8 · target = {path.name!r}\n{probe['code']}"
+                    scripts = f"预期输出 {probe['expected']!r}"
+                    known = None
                 else:
-                    permission["reason"] = "prompted" if self.approve is not None else "approval_unavailable"
+                    try:
+                        plan = detect_tests(path)
+                    except PermissionDenied:
+                        permission.update(decision="blocked", classification="never", reason="never")
+                        raise
+                    runner, command_text, scripts, fingerprint = plan
+                    test_scope = "shared" if scripts else str(path)
+                    known = f"{runner}:{test_scope}:{command_text}:{fingerprint}"
                     risk = "测试脚本使用当前账户权限运行，可能执行项目配置中的命令。"
-                    description = f"运行项目测试\n{path}\n命令：{command_text}\n{risk}"
-                    if scripts:
-                        description += "\n" + scripts
-                    save_approval = not ask_each_time and self.store is not None
-                    if save_approval:
-                        description += ("\n记住后，将用于其他项目中相同的测试脚本和依赖配置。" if scripts
-                                        else "\n记住后，将用于当前目录中相同的测试配置。")
-                    prompt_type = TestApprovalPrompt if save_approval else ApprovalPrompt
-                    description = prompt_type(description, {
-                        "kind": "command", "target": str(path), "command": command_text, "risk": risk,
-                        "detail": scripts,
-                    })
-                    answer = await self.approve(description) if self.approve is not None else False
-                    if answer is not True and answer is not ApprovalChoice.REUSE:
-                        permission["approval"] = "denied"
-                        raise ApprovalDenied(answer=answer)
-                    self.policy.refresh()
-                    if self.policy.rules.get(name) == "deny":
-                        permission.update(decision="blocked", reason="policy_denied")
-                        raise PermissionDenied("项目权限规则已拒绝此工具")
-                    if answer is ApprovalChoice.REUSE and save_approval and not self.policy.asks_each_time(name):
-                        self.store.save("test_approvals", known, True)
-                        permission["approval"] = "approved_test"
-                    else:
-                        permission["approval"] = "approved"
 
                 async def run_tests():
                     if self.before_change:
                         await self.before_change(None)
+                    def output_chunk(text):
+                        self.event("tool_output", {"id": info["id"], "text": text})
+
+                    if probe:
+                        output, code, passed = await run_probe(path, probe, self.event, output_chunk)
+                        return ToolOutcome(output, "completed" if passed else "failed", exit_code=code)
                     if detect_tests(path) != plan:
                         raise ValueError("检测到测试命令已变更，请重新申请执行")
-                    return await self.execute("run_command", path, {"command": command_text},
-                                              output_chunk=lambda text: self.event("tool_output", {"id": info["id"], "text": text}))
+                    outcome = await self.execute("run_command", path, {"command": command_text}, output_chunk=output_chunk)
+                    if runner == "unittest" and "Ran 0 tests" in outcome.output:
+                        raise NoTestRunner("未发现可执行的测试。请用 run_tests 的 probe 验证行为。")
+                    return outcome
 
-                return run_tests
-            if builtin:
+                run = run_tests
+            elif builtin:
                 prompt, run = self._prepare_builtin(name, path, arguments, info["id"])
             else:
                 prompt = entry.approval_preview(arguments) if entry.approval_preview else f"运行工具 {name}\n{path}"
@@ -404,6 +441,38 @@ class Tools:
                                       permission_mode=mode, project=str(self.project),
                                       resource=relative.as_posix() if relative is not None else None)
                     return run
+
+            if tests:
+                save_approval = known is not None and not ask_each_time and self.store is not None
+                if save_approval and self.store.settings("test_approvals").get(known):
+                    permission.update(reason="remembered_test", approval="reused_test")
+                else:
+                    permission["reason"] = "prompted" if self.approve is not None else "approval_unavailable"
+                    description = f"运行项目测试\n{path}\n命令：{command_text}\n{risk}"
+                    if scripts:
+                        description += "\n" + scripts
+                    if save_approval:
+                        description += ("\n记住后，将用于其他项目中相同的测试脚本和依赖配置。" if scripts
+                                        else "\n记住后，将用于当前目录中相同的测试配置。")
+                    prompt_type = TestApprovalPrompt if save_approval else ApprovalPrompt
+                    description = prompt_type(description, {
+                        "kind": "command", "target": str(path), "command": command_text, "risk": risk,
+                        "detail": scripts,
+                    })
+                    answer = await self.approve(description) if self.approve is not None else False
+                    if answer is not True and not (save_approval and answer is ApprovalChoice.REUSE):
+                        permission["approval"] = "denied"
+                        raise ApprovalDenied(answer=answer)
+                    self.policy.refresh()
+                    if self.policy.rules.get(name) == "deny":
+                        permission.update(decision="blocked", reason="policy_denied")
+                        raise PermissionDenied("项目权限规则已拒绝此工具")
+                    if answer is ApprovalChoice.REUSE and save_approval and not self.policy.asks_each_time(name):
+                        self.store.save("test_approvals", known, True)
+                        permission["approval"] = "approved_test"
+                    else:
+                        permission["approval"] = "approved"
+                return run
 
             # A create-only file has no second write to the same path worth pre-authorizing.
             if name in OFFICE_TOOLS:
@@ -518,6 +587,7 @@ class Tools:
                     for file in tracked:
                         if not file.exists():
                             del self._completion_results["file", file]
+                            self.pending_checks.discard(file)
                             outcome.output += f"\n命令执行后原路径已不存在：{file.relative_to(self.project)}。如需交付，请核对新路径或恢复文件。"
                 return outcome
             return await self.execute(name, path, arguments)
@@ -580,7 +650,7 @@ class Tools:
                 return await web_search(self.http_client, **arguments, configured=configured, event=self.event)
             return await fetch_url(self.http_client, **arguments)
         output, code = await command(path, arguments["command"], self.event, output_chunk)
-        return ToolOutcome(output, "completed" if code == 0 else "failed")
+        return ToolOutcome(output, "completed" if code == 0 else "failed", exit_code=code)
 
     @staticmethod
     async def scan(operation):

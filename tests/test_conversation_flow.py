@@ -7,11 +7,86 @@ from pathlib import Path
 import httpx
 
 from liancode.agent import Agent, ModelConnection
+from liancode.agent.desktop_bridge import DesktopSessionServer, desktop_permission_mode
 from liancode.agent.transport import LocalSessionServer
 from liancode.storage import Store
 
 
 class ConversationFlowTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_queued_and_unconsumed_steering_inputs_keep_their_own_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "app.db")
+            task = store.new_task(directory, "队列权限")
+            calls = []
+
+            async def dispatch(_, prompt, emit, approve):
+                calls.append((prompt, desktop_permission_mode.get()))
+                return "已完成"
+
+            server = DesktopSessionServer(store, "token", dispatch, None)
+            for request in (
+                {"op": "submit", "prompt": "当前", "permission_mode": "full", "request_id": "first"},
+                {"op": "queue", "prompt": "旧输入"},
+                {"op": "queue", "prompt": "排队", "permission_mode": "assist"},
+                {"op": "steer", "prompt": "下一轮", "permission_mode": "full"},
+                {"op": "queue", "prompt": "询问", "permission_mode": "ask"},
+            ):
+                self.assertTrue((await server._respond(dict(request, task=task)))["ok"])
+            async with asyncio.timeout(3):
+                while server._runs:
+                    await asyncio.sleep(0.01)
+            self.assertEqual(calls, [("当前", "full"), ("旧输入", "ask"), ("排队", "assist"),
+                                     ("下一轮", "full"), ("询问", "ask")])
+
+    async def test_desktop_idle_steer_and_manual_queue_resume_use_sent_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "app.db")
+            task = store.new_task(directory, "继续权限")
+            calls = []
+
+            async def dispatch(_, prompt, emit, approve):
+                server.steering(task)(True)
+                calls.append((prompt, desktop_permission_mode.get()))
+                return "已暂停"
+
+            server = DesktopSessionServer(store, "token", dispatch, None)
+            for op, prompt, mode in (("steer", "当前", "assist"), ("steer", "中途补充", "full"), ("queue", "继续", "full")):
+                self.assertTrue((await server._respond({"op": op, "task": task, "prompt": prompt,
+                                                        "permission_mode": mode}))["ok"])
+            await server._runs[task]
+            self.assertEqual(await server._respond({"op": "queue_next", "task": task}), {"ok": True, "started": True})
+            await server._runs[task]
+            self.assertEqual(calls, [("当前", "assist"), ("继续", "full")])
+            self.assertEqual(store.session_inputs(task), [])
+
+    async def test_invalid_or_non_desktop_queue_permissions_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "app.db")
+            task = store.new_task(directory, "权限校验")
+            for server, mode in ((DesktopSessionServer(store, "token", None, None), "other"),
+                                 (LocalSessionServer(store, "token", None), "full")):
+                server._runs[task] = object()
+                for op in ("queue", "steer"):
+                    self.assertEqual(await server._respond({"op": op, "task": task, "prompt": "排队",
+                                                            "permission_mode": mode}),
+                                     {"ok": False, "error": "invalid_request"})
+            self.assertEqual(store.session_inputs(task), [])
+
+    async def test_local_server_does_not_apply_a_saved_desktop_permission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "app.db")
+            task = store.new_task(directory, "本地队列")
+            store.save("session_inputs", str(task), [
+                {"id": "desktop", "kind": "queue", "prompt": "排队", "permission_mode": "full"},
+            ])
+
+            async def dispatch(_, prompt, emit, approve):
+                return desktop_permission_mode.get()
+
+            server = LocalSessionServer(store, "token", dispatch)
+            await server._respond({"op": "queue_next", "task": task})
+            self.assertEqual(await server._runs[task], "ask")
+
     async def test_queued_prompts_start_in_order_after_the_current_run(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / "app.db")
