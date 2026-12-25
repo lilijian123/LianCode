@@ -303,7 +303,7 @@ class Providers:
                                protocol="Anthropic Messages" if provider["protocol"] == "anthropic"
                                else "OpenAI Chat Completions",
                                context_tokens=model["context_tokens"] or 32_768,
-                               max_rounds=model.get("max_rounds", 12),
+                               max_rounds=model.get("max_rounds", ModelConnection.max_rounds),
                                input_price=model.get("input_price", ""), output_price=model.get("output_price", ""),
                                currency=model.get("currency", ""), units=model.get("units", 1_000_000),
                                retries=model.get("retries", 1), fallback=model.get("fallback", ""),

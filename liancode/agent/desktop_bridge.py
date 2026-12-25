@@ -58,7 +58,7 @@ def _model_config(raw):
             and not endpoint.userinfo and not endpoint.query and not endpoint.fragment
             and config.protocol == "OpenAI Chat Completions"
             and 0 <= config.retries <= 5 and config.fallback != config.name
-            and min(config.units, config.context_tokens, config.max_rounds) > 0):
+            and min(config.units, config.context_tokens) > 0 and config.max_rounds >= 0):
         raise ValueError
     for price in (config.input_price, config.output_price):
         if price:

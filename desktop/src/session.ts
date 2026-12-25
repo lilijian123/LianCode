@@ -65,6 +65,10 @@ export function executionOutcome(events: SessionEvent[]): {status: string; detai
   const status = state?.status ?? '就绪';
   const detail = state?.detail ?? (events.findLast((event, index) => index > start && event.kind === 'state' &&
     (event.data as {status?: string})?.status === status)?.data as {detail?: string} | undefined)?.detail;
+  // Older runs only recorded the round limit as a failure with this detail.
+  if (status === '失败' && detail === '达到执行轮数上限，请缩小需求或调整模型配置后续聊') {
+    return {status: '已暂停', detail: '已达到本次执行的轮数上限，可从当前进度继续。'};
+  }
   return detail ? {status, detail} : {status};
 }
 

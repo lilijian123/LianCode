@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import {
-  AppWindow, ArrowDown, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, Code2, Coins, Database, FileText, FolderOpen, FolderPlus, FolderTree, GitCompareArrows,
+  AppWindow, ArrowDown, ArrowUp, Boxes, Brain, CalendarClock, ChevronDown, ChevronRight, CircleAlert, CirclePause, Code2, Coins, Database, FileText, FolderOpen, FolderPlus, FolderTree, GitCompareArrows,
   Layers, MessageCircle, Moon, MoreHorizontal, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Search, Settings, ShieldAlert, ShieldCheck, ShieldQuestion,
   ListChecks, NotebookText, Presentation, Square, Sun, Terminal, Trash2, X,
 } from 'lucide-react';
@@ -1346,14 +1346,14 @@ function App() {
           </div>}
           {connected && !active && (status === '已暂停' || status === '已拒绝' ||
             (status === '失败' && outcome.detail && !retryableReply && (!lastError || lastError.seq <= recentInput))) &&
-            <div className="alert" role="status">
-            <CircleAlert size={17}/><span>{status === '失败' ? '任务未完成' :
-              outcome.detail ? status + ' · ' + outcome.detail : status}</span>
+            <div className={status === '已暂停' ? 'alert paused' : 'alert'} role="status">
+            {status === '已暂停' ? <CirclePause size={17}/> : <CircleAlert size={17}/>}
+            <span>{outcome.detail ? status + ' · ' + outcome.detail : status}</span>
             {status === '失败' && <button type="button" className="secondary-button" onClick={() => setPane('activity')}>查看详情</button>}
             {status === '已暂停' && <button type="button" className="secondary-button" disabled={!model || submitting}
               onClick={() => {
                 setPrompt(previous => previous.trim() ? previous :
-                  '请从已保存的进度继续。先核对失败原因，调整参数或说明需要我补充的信息；不要原样重复失败操作。');
+                  '请从已保存的进度继续，先核对上次的执行结果，再完成剩余工作。如有失败，请先分析原因再重试。');
                 window.requestAnimationFrame(() => {
                   const input = composer.current;
                   input?.focus();

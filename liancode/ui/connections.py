@@ -99,7 +99,7 @@ class ConnectionDialog(QDialog):
         advanced_form = QFormLayout(advanced)
         advanced_form.setContentsMargins(0, 0, 0, 0)
         for key, label in (
-            ("context_tokens", "上下文 Token 预算"), ("max_rounds", "执行轮数上限"),
+            ("context_tokens", "上下文 Token 预算"), ("max_rounds", "定时任务轮数上限（0 使用默认值）"),
             ("input_price", "输入单价"), ("output_price", "输出单价"),
             ("units", "单价对应 Token 数"), ("currency", "币种"),
         ):
@@ -181,7 +181,7 @@ class ConnectionDialog(QDialog):
                         raise ValueError
             for key in ("units", "context_tokens", "max_rounds"):
                 values[key] = int(values[key])
-                if values[key] <= 0:
+                if values[key] < (0 if key == "max_rounds" else 1):
                     raise ValueError
         except (ValueError, InvalidOperation, httpx.InvalidURL):
             self.notice.setText("请检查连接名称、HTTP(S) 端点、模型 ID 和高级设置。")

@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,6 +7,7 @@ from unittest.mock import AsyncMock
 
 from liancode.agent import Agent, Hooks, ModelConnection
 from liancode.agent.desktop_notifications import completion_title
+from liancode.agent.providers import Providers
 from liancode.agent.transport import LocalSessionServer
 from liancode.storage import Store
 
@@ -18,6 +20,17 @@ def batch(*tools):
     calls = [{"id": str(index), "type": "function", "function": {"name": name, "arguments": args}}
              for index, (name, args) in enumerate(tools)]
     return {"role": "assistant", "content": "", "tool_calls": calls}, {}
+
+
+def write_code(text, path="calc.py"):
+    return ("write_file", json.dumps({"path": path, "text": text}))
+
+
+def shell(command):
+    return ("run_command", json.dumps({"path": ".", "command": command}))
+
+
+REMOVE = "Remove-Item -LiteralPath" if os.name == "nt" else "rm --"
 
 
 class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
@@ -100,6 +113,25 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "已完成")
         self.assertEqual((self.project / "a.txt").read_text(), "b")
 
+    async def test_cleanup_after_successful_test_retires_the_edited_temporary_file(self):
+        self.approve.return_value = True
+        script = self.project / "check.py"
+        script.write_text("assert 2 + 2 == 5")
+        edit = ("edit_file", '{"path":"check.py","old_text":"5","new_text":"4"}')
+        result = await self.execute(batch(edit), batch(shell("python check.py")),
+                                    batch(shell(f"{REMOVE} check.py")), reply("检查通过，已清理"))
+        self.assertFalse(script.exists())
+        self.assertEqual([e["data"]["status"] for e in self.store.events(self.task, "tool_finished")],
+                         ["completed", "completed", "completed"])
+        self.assertEqual(result, "已完成", self.last("state"))
+
+    async def test_failed_cleanup_is_not_excused_by_a_later_successful_command(self):
+        self.approve.return_value = True
+        result = await self.execute(batch(write_code("pass")), batch(shell(f"{REMOVE} calc.py; exit 1")),
+                                    batch(shell("echo done")), reply("完成"))
+        self.assertEqual(result, "失败")
+        self.assertIn("calc.py", self.last("state")["detail"])
+
     async def test_missing_output_at_stop_invalidates_successful_write_after_hook_rewrite(self):
         self.approve.return_value = True
         self.hooks.on("PreToolUse", lambda info: dict(info, arguments={"path": "actual.txt", "text": "v"}))
@@ -113,6 +145,7 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.last("tool_finished")["status"], "completed")
         self.assertEqual(result, "失败")
         self.assertIn("write_file", self.last("state")["detail"])
+        self.assertIn("actual.txt", self.last("state")["detail"])
 
     async def test_failed_test_command_cannot_be_reported_as_passing(self):
         self.approve.return_value = True
@@ -214,6 +247,40 @@ class LoopOutcomeTests(unittest.IsolatedAsyncioTestCase):
         receipts = [message["content"] for message in self.store.messages(self.task) if message["role"] == "tool"]
         self.assertEqual(len(set(receipts)), 3)
         self.assertTrue(all("完整工具结果" in text for text in receipts))
+
+    async def test_interactive_runs_ignore_default_legacy_and_custom_round_limits(self):
+        for settings in ({}, {"max_rounds": 12}, {"max_rounds": 1}):
+            with self.subTest(settings=settings):
+                self.config = Providers.connection(
+                    {"id": "local", "endpoint": "https://test.invalid/v1", "protocol": "openai"},
+                    {"id": "fixture", "context_tokens": None, **settings})
+                reads = [batch(("list_files", '{"path":"."}')) for _ in range(25)]
+                result = await self.execute(*reads, reply("检查完成"))
+                self.assertEqual(result, "已完成", self.last("state"))
+                self.assertEqual(self.store.messages(self.task)[-1]["content"], "检查完成")
+
+    async def test_interactive_agent_command_ignores_model_round_limit(self):
+        self.config.max_rounds = 1
+        self.store.save("agents", "reader", {"enabled": True, "role": "检查", "tools": ["list_files"]})
+        result = await self.execute(batch(("list_files", '{"path":"."}')), reply("已检查"),
+                                    prompt="/agent reader\n检查")
+        self.assertEqual(result, "已完成", self.last("state"))
+        self.assertEqual(self.store.messages(self.task)[-1]["content"], "已检查")
+
+    async def test_scheduled_run_keeps_its_default_or_configured_round_limit(self):
+        for configured, limit in ((None, 24), (12, 12), (2, 2)):
+            with self.subTest(limit=limit):
+                if configured is not None:
+                    self.config.max_rounds = configured
+                reads = [batch(("list_files", '{"path":"."}')) for _ in range(limit)]
+                self.agent.request = AsyncMock(side_effect=[*reads, reply("不应超限执行")])
+                result = await self.agent.run(self.task, self.project, self.config, "", "定期检查",
+                                              lambda *_: None, unattended=True)
+                self.assertEqual(result, "已暂停", self.last("state"))
+                self.assertIn(f"{limit} 轮", self.last("state")["detail"])
+                self.assertEqual(self.store.messages(self.task)[-1]["role"], "tool")
+                self.assertEqual(self.last("session_ended")["reason"], "paused")
+                self.assertEqual(await self.execute(reply("已检查"), prompt="继续"), "已完成")
 
     async def test_paused_session_keeps_queue_until_explicit_resume(self):
         server = LocalSessionServer(self.store, "token", None)

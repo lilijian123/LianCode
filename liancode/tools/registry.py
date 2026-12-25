@@ -195,7 +195,7 @@ class Tools:
             if status != "completed":
                 return ToolOutcome(f"{name} 未完成，请查看工具详情。", status)
             if kind == "file" and not path.is_file():
-                return ToolOutcome(f"{name} 的输出文件不存在，请核实执行结果。", "failed")
+                return ToolOutcome(f"{name} 的输出文件不存在：{path.relative_to(self.project)}", "failed")
         return None
 
     async def invoke(self, name, arguments, allowed=None, call_id=None, *, actor="agent", return_outcome=False):
@@ -508,8 +508,18 @@ class Tools:
                 key = save_project_memory(self.project, record)
                 return f"已保存项目记忆 #{key}"
             if name == "run_command":
-                return await self.execute(name, path, arguments,
-                                          output_chunk=lambda text: self.event("tool_output", {"id": reference, "text": text}))
+                # A later command can move or clean up a file that was successfully edited.
+                tracked = [p for (_, p), (tool, status) in self._completion_results.items()
+                           if tool in ("edit_file", "write_file") and status == "completed" and p.is_file()]
+                outcome = await self.execute(
+                    name, path, arguments,
+                    output_chunk=lambda text: self.event("tool_output", {"id": reference, "text": text}))
+                if outcome.status == "completed":
+                    for file in tracked:
+                        if not file.exists():
+                            del self._completion_results["file", file]
+                            outcome.output += f"\n命令执行后原路径已不存在：{file.relative_to(self.project)}。如需交付，请核对新路径或恢复文件。"
+                return outcome
             return await self.execute(name, path, arguments)
 
         return ApprovalPrompt(f"{title}\n{target}", metadata), run

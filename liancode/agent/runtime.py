@@ -222,6 +222,7 @@ class Agent(AgentLoop):
                                         coordinator=coordinator, cooperating_writer=cooperating_writer,
                                         active_work=active_work, mcp=mcp)
             capabilities.register()
+        max_rounds = (config.max_rounds or 24) if unattended else None
         skill_context = ""
 
         async def delegate(name, request):
@@ -243,7 +244,8 @@ class Agent(AgentLoop):
                     return await self.loop(config, secret, rules, child_history, schemas,
                                            partial(tools.invoke, allowed=allowed_names, actor=f"subagent/{name}",
                                                    return_outcome=True),
-                                           event, record_work_text, lambda _: None, images=images if action == "/agent" else ())
+                                           event, record_work_text, lambda _: None, max_rounds=max_rounds,
+                                           images=images if action == "/agent" else ())
 
                 try:
                     result = await (active_work.run(task, "subagent", name, request, execute) if active_work else execute())
@@ -408,6 +410,7 @@ class Agent(AgentLoop):
                     return
                 await self.loop(config, secret, identity, [], model_schemas, return_tool, event, emit,
                                 partial(self.store.add_messages, task), prepare, images=images, steer=steer,
+                                max_rounds=max_rounds,
                                 journal=self.tool_journal(task, run) if run is not None else None,
                                 drain=capabilities.drain if capabilities else None,
                                 reminder=capabilities.todo_reminder if capabilities else None,

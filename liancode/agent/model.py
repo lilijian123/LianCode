@@ -37,7 +37,7 @@ class ModelConnection:
     currency: str = ""
     units: int = 1_000_000
     context_tokens: int = 32_768
-    max_rounds: int = 12
+    max_rounds: int = 0  # Unattended runs only. Zero uses the default limit.
     retries: int = 1
     fallback: str = ""
     tool_calling: bool | None = None

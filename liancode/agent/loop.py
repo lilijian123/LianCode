@@ -76,13 +76,13 @@ class AgentLoop:
 
     async def loop(self, config, secret, rules, history, schemas, invoke, event, emit, save, prepare=None,
                    *, journal: ToolJournal | None = None, images=(), steer=None, drain=None,
-                   reminder=None, before_stop=None):
+                   reminder=None, before_stop=None, max_rounds=None):
         tool_batches = 0
         rounds = 0
         recover_context = False
         last_failure = None
         repeats = 0
-        while rounds < config.max_rounds:
+        while max_rounds is None or rounds < max_rounds:
             if steer and steer():
                 history.extend(steer(True))
                 last_failure = None
@@ -278,4 +278,4 @@ class AgentLoop:
                     history.append(steering)
                     continue
                 return message["content"]
-        raise ContextLimit("达到执行轮数上限，请缩小需求或调整模型配置后续聊")
+        raise RunHalted("paused", f"已达到本次执行的 {max_rounds} 轮上限，可从当前进度继续。")

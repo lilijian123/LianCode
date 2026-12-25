@@ -171,3 +171,21 @@ test('terminal outcome preserves pause detail across transport completion and no
   assert.deepEqual(executionOutcome([...events, {seq:4,kind:'transport_submitted',data:{}},
     {seq:5,kind:'transport_finished',data:{status:'已拒绝'}}]), {status:'已拒绝'});
 });
+
+test('only a saved round-limit failure is resumable and a later reply clears the notice', () => {
+  const events = [
+    {seq: 1, kind: 'run_started', data: {}},
+    {seq: 2, kind: 'state', data: {status: '失败', detail: '达到执行轮数上限，请缩小需求或调整模型配置后续聊'}},
+    {seq: 3, kind: 'transport_finished', data: {status: '失败'}},
+  ];
+  assert.equal(executionOutcome(events).status, '已暂停');
+  assert.match(executionOutcome(events).detail, /轮数上限/);
+  events.push({seq: 4, kind: 'run_started', data: {}},
+    {seq: 5, kind: 'state', data: {status: '失败', detail: '连接异常'}},
+    {seq: 6, kind: 'transport_finished', data: {status: '失败'}});
+  assert.deepEqual(executionOutcome(events), {status: '失败', detail: '连接异常'});
+  events.push({seq: 7, kind: 'run_started', data: {}},
+    {seq: 8, kind: 'state', data: {status: '已完成', detail: ''}},
+    {seq: 9, kind: 'transport_finished', data: {status: '已完成'}});
+  assert.deepEqual(executionOutcome(events), {status: '已完成'});
+});
